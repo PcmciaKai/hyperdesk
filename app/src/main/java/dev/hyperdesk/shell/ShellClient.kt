@@ -210,6 +210,63 @@ object ShellClient {
         }
     }
 
+    /** Starts streaming raw evdev touch frames from the built-in touchscreen. [cb] gets true if active. */
+    fun startTouch(callback: ITouchCallback, cb: (Boolean) -> Unit) {
+        io.execute {
+            var ok = false
+            val svc = shizuku
+            if (svc != null) {
+                try {
+                    ok = svc.startTouch(callback)
+                } catch (e: Exception) {
+                    if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                        if (shizuku === svc) shizuku = null
+                    }
+                }
+            } else {
+                val b = remote
+                if (b != null) {
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeStrongBinder(callback.asBinder())
+                        if (b.transact(ShellServer.TRANSACT_TOUCH_START, data, reply, 0)) ok = reply.readInt() == 1
+                    } catch (_: Exception) {
+                    } finally {
+                        data.recycle()
+                        reply.recycle()
+                    }
+                }
+            }
+            main.post { cb(ok) }
+        }
+    }
+
+    /** Stops the raw evdev touch reader in the helper. */
+    fun stopTouch() {
+        io.execute {
+            val svc = shizuku
+            if (svc != null) {
+                try {
+                    svc.stopTouch()
+                } catch (e: Exception) {
+                    if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                        if (shizuku === svc) shizuku = null
+                    }
+                }
+                return@execute
+            }
+            val b = remote ?: return@execute
+            val data = Parcel.obtain()
+            try {
+                b.transact(ShellServer.TRANSACT_TOUCH_STOP, data, null, IBinder.FLAG_ONEWAY)
+            } catch (_: Exception) {
+            } finally {
+                data.recycle()
+            }
+        }
+    }
+
     private val pending = HashMap<String, String>()
 
     /** Like [request], but while one is queued under [key] a newer one replaces it. For per-frame updates. */

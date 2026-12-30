@@ -53,4 +53,15 @@ class ShellUserService : IShellService.Stub {
         if (surface == null) return -1
         return ShellServer.createDesktopDisplay(surface, width, height, dpi)
     }
+
+    override fun startTouch(callback: ITouchCallback?): Boolean {
+        checkCaller()
+        if (callback == null) return false
+        return ShellServer.Touch.start(callback)
+    }
+
+    override fun stopTouch() {
+        checkCaller()
+        ShellServer.Touch.stop()
+    }
 }

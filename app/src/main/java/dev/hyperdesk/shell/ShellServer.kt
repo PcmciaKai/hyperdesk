@@ -25,7 +25,7 @@ import kotlin.concurrent.thread
 @SuppressLint("PrivateApi", "BlockedPrivateApi")
 object ShellServer {
     const val SOCKET = "hyperdesk_shell"
-    const val VERSION = 2
+    const val VERSION = 3
 
     private val associated = HashMap<String, String>()
     private val unscaledDisplays = HashSet<Int>()
@@ -71,6 +71,8 @@ object ShellServer {
     const val TRANSACT_SNAPSHOT = 3
     const val TRANSACT_POINTER = 4
     const val TRANSACT_DISPLAY = 5
+    const val TRANSACT_TOUCH_START = 6
+    const val TRANSACT_TOUCH_STOP = 7
     private var appUid = -1
     @Volatile private var appLinked = false
 
@@ -97,6 +99,7 @@ object ShellServer {
     }
 
     internal fun cleanup() {
+        try { Touch.stop() } catch (_: Throwable) {}
         try { Pointer.stop() } catch (_: Throwable) {}
         try { DesktopDisplay.release() } catch (_: Throwable) {}
         try { mouse(-1) } catch (_: Throwable) {}
@@ -127,6 +130,16 @@ object ShellServer {
                     val surface = android.view.Surface.CREATOR.createFromParcel(data)
                     val id = createDesktopDisplay(surface, data.readInt(), data.readInt(), data.readInt())
                     reply?.writeInt(id)
+                    return true
+                }
+                TRANSACT_TOUCH_START -> {
+                    val cb = ITouchCallback.Stub.asInterface(data.readStrongBinder())
+                    val ok = cb != null && Touch.start(cb)
+                    reply?.writeInt(if (ok) 1 else 0)
+                    return true
+                }
+                TRANSACT_TOUCH_STOP -> {
+                    Touch.stop()
                     return true
                 }
                 TRANSACT_REGISTER -> {
@@ -840,6 +853,298 @@ object ShellServer {
                 else -> return
             }
             writeLocked("""{"id":1,"command":"inject","events":[$ev]}""")
+        }
+    }
+
+    /**
+     * Streams raw kernel multi-touch frames from the built-in touchscreen evdev node while the phone
+     * touchpad is active. On Android 16/17, AccessibilityInputFilter's multi-device policy cancels an
+     * active touchscreen stream (ACTION_CANCEL) the moment our virtual uinput mouse emits HOVER_MOVE;
+     * reading evdev directly keeps continuous drags unbroken.
+     */
+    object Touch {
+        private const val EV_SYN = 0x00
+        private const val EV_KEY = 0x01
+        private const val EV_ABS = 0x03
+        private const val SYN_REPORT = 0x00
+        private const val SYN_MT_REPORT = 0x02
+        private const val SYN_DROPPED = 0x03
+        private const val BTN_TOUCH = 0x14a
+        private const val ABS_MT_SLOT = 0x2f
+        private const val ABS_MT_POSITION_X = 0x35
+        private const val ABS_MT_POSITION_Y = 0x36
+        private const val ABS_MT_TRACKING_ID = 0x39
+        private const val MAX_SLOTS = 10
+
+        private data class Device(
+            val path: String,
+            val minX: Int,
+            val maxX: Int,
+            val minY: Int,
+            val maxY: Int,
+            val hasSlots: Boolean,
+        )
+
+        private class Slot {
+            var trackingId = -1
+            var rawX = 0
+            var rawY = 0
+            var active = false
+        }
+
+        private var cachedDevice: Device? = null
+        @Volatile private var running = false
+        private var readerThread: Thread? = null
+        private var activeCallback: ITouchCallback? = null
+        private var deathRecipient: IBinder.DeathRecipient? = null
+
+        private fun findTouchscreen(): Device? {
+            cachedDevice?.let { dev ->
+                if (java.io.File(dev.path).canRead()) return dev
+            }
+            val out = try {
+                sh("getevent -p 2>/dev/null")
+            } catch (_: Throwable) {
+                return null
+            }
+            val rangeRe = Regex("""\b00(2f|35|36|39)\s*:\s*value\s+-?\d+,\s*min\s+(-?\d+),\s*max\s+(-?\d+)""")
+            var path: String? = null
+            var name = ""
+            var inAbs = false
+            var direct = false
+            var hasSlots = false
+            var hasTracking = false
+            var minX = 0; var maxX = -1
+            var minY = 0; var maxY = -1
+            var bestDirect: Device? = null
+            var bestFallback: Device? = null
+
+            fun finishBlock() {
+                val p = path ?: return
+                if (maxX > minX && maxY > minY && hasTracking && !name.contains("uinput", ignoreCase = true) && !name.contains("HyperDesk", ignoreCase = true)) {
+                    val dev = Device(p, minX, maxX, minY, maxY, hasSlots)
+                    if (direct && bestDirect == null) bestDirect = dev
+                    else if (bestFallback == null) bestFallback = dev
+                }
+            }
+
+            for (raw in out.lines()) {
+                val line = raw.trim()
+                if (line.startsWith("add device ")) {
+                    finishBlock()
+                    path = line.substringAfter(": ").trim().takeIf { it.startsWith("/dev/input/") }
+                    name = ""
+                    inAbs = false
+                    direct = false
+                    hasSlots = false
+                    hasTracking = false
+                    minX = 0; maxX = -1
+                    minY = 0; maxY = -1
+                    continue
+                }
+                if (line.startsWith("name:")) {
+                    name = line.substringAfter("name:").trim().trim('"')
+                    continue
+                }
+                if (line.startsWith("ABS (0003):")) {
+                    inAbs = true
+                } else if (line.startsWith("KEY (") || line.startsWith("REL (") || line.startsWith("MSC (") ||
+                    line.startsWith("SW (") || line.startsWith("LED (") || line.startsWith("FF (") ||
+                    line.startsWith("input props:")
+                ) {
+                    inAbs = false
+                }
+                if (line == "INPUT_PROP_DIRECT") {
+                    direct = true
+                    continue
+                }
+                if (inAbs) {
+                    val m = rangeRe.find(line)
+                    if (m != null) {
+                        val mn = m.groupValues[2].toInt()
+                        val mx = m.groupValues[3].toInt()
+                        when (m.groupValues[1]) {
+                            "2f" -> hasSlots = true
+                            "35" -> { minX = mn; maxX = mx }
+                            "36" -> { minY = mn; maxY = mx }
+                            "39" -> hasTracking = true
+                        }
+                    }
+                }
+            }
+            finishBlock()
+            val chosen = bestDirect ?: bestFallback
+            cachedDevice = chosen
+            return chosen
+        }
+
+        @Synchronized
+        fun start(cb: ITouchCallback): Boolean {
+            stop()
+            val dev = findTouchscreen() ?: return false
+            val fd = try {
+                android.system.Os.open(dev.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK, 0)
+            } catch (t: Throwable) {
+                System.err.println("Touch.start open(${dev.path}): $t")
+                return false
+            }
+            activeCallback = cb
+            val dr = IBinder.DeathRecipient { stop() }
+            deathRecipient = dr
+            try {
+                cb.asBinder().linkToDeath(dr, 0)
+            } catch (_: Throwable) {
+                try { android.system.Os.close(fd) } catch (_: Throwable) {}
+                activeCallback = null
+                deathRecipient = null
+                return false
+            }
+            running = true
+            readerThread = thread(isDaemon = true, name = "hyperdesk-touch") {
+                runReader(fd, dev, cb)
+            }
+            return true
+        }
+
+        @Synchronized
+        fun stop() {
+            running = false
+            val cb = activeCallback
+            val dr = deathRecipient
+            activeCallback = null
+            deathRecipient = null
+            if (cb != null && dr != null) {
+                try { cb.asBinder().unlinkToDeath(dr, 0) } catch (_: Throwable) {}
+            }
+            val t = readerThread
+            readerThread = null
+            if (t != null && t !== Thread.currentThread()) {
+                try { t.join(250) } catch (_: Throwable) {}
+            }
+        }
+
+        private fun runReader(fd: java.io.FileDescriptor, dev: Device, cb: ITouchCallback) {
+            val is64 = android.os.Process.is64Bit()
+            val evSize = if (is64) 24 else 16
+            val tOff = if (is64) 16 else 8
+            val cOff = if (is64) 18 else 10
+            val vOff = if (is64) 20 else 12
+            val buf = ByteArray(evSize * 64)
+            var pending = 0
+            val slots = Array(MAX_SLOTS) { Slot() }
+            var currentSlot = 0
+            var hadActive = false
+            val spanX = (dev.maxX - dev.minX).toFloat()
+            val spanY = (dev.maxY - dev.minY).toFloat()
+            val pfd = arrayOf(
+                android.system.StructPollfd().apply {
+                    this.fd = fd
+                    events = android.system.OsConstants.POLLIN.toShort()
+                },
+            )
+
+            try {
+                while (running) {
+                    val ready = try {
+                        android.system.Os.poll(pfd, 50)
+                    } catch (e: android.system.ErrnoException) {
+                        if (e.errno == android.system.OsConstants.EINTR) continue
+                        break
+                    }
+                    if (!running) break
+                    if (ready <= 0) continue
+
+                    val n = try {
+                        android.system.Os.read(fd, buf, pending, buf.size - pending)
+                    } catch (e: android.system.ErrnoException) {
+                        if (e.errno == android.system.OsConstants.EAGAIN || e.errno == android.system.OsConstants.EINTR) continue
+                        break
+                    }
+                    if (n <= 0) break
+                    val total = pending + n
+                    val aligned = total - (total % evSize)
+                    var off = 0
+                    while (off < aligned) {
+                        val type = (buf[off + tOff].toInt() and 0xFF) or ((buf[off + tOff + 1].toInt() and 0xFF) shl 8)
+                        val code = (buf[off + cOff].toInt() and 0xFF) or ((buf[off + cOff + 1].toInt() and 0xFF) shl 8)
+                        val value = (buf[off + vOff].toInt() and 0xFF) or
+                            ((buf[off + vOff + 1].toInt() and 0xFF) shl 8) or
+                            ((buf[off + vOff + 2].toInt() and 0xFF) shl 16) or
+                            (buf[off + vOff + 3].toInt() shl 24)
+                        off += evSize
+
+                        when (type) {
+                            EV_ABS -> when (code) {
+                                ABS_MT_SLOT -> currentSlot = value.coerceIn(0, MAX_SLOTS - 1)
+                                ABS_MT_TRACKING_ID -> {
+                                    val s = slots[currentSlot]
+                                    if (value < 0) {
+                                        s.trackingId = -1
+                                        s.active = false
+                                    } else {
+                                        s.trackingId = value
+                                        s.active = true
+                                    }
+                                }
+                                ABS_MT_POSITION_X -> slots[currentSlot].rawX = value
+                                ABS_MT_POSITION_Y -> slots[currentSlot].rawY = value
+                            }
+                            EV_KEY -> if (code == BTN_TOUCH && value == 0) {
+                                for (s in slots) {
+                                    s.trackingId = -1
+                                    s.active = false
+                                }
+                            }
+                            EV_SYN -> when (code) {
+                                SYN_MT_REPORT -> if (!dev.hasSlots && currentSlot + 1 < MAX_SLOTS) currentSlot++
+                                SYN_DROPPED -> {
+                                    for (s in slots) {
+                                        s.trackingId = -1
+                                        s.active = false
+                                    }
+                                    currentSlot = 0
+                                }
+                                SYN_REPORT -> {
+                                    var count = 0
+                                    for (s in slots) if (s.active && s.trackingId >= 0) count++
+                                    if (count > 0 || hadActive) {
+                                        val ids = IntArray(count)
+                                        val xs = FloatArray(count)
+                                        val ys = FloatArray(count)
+                                        var idx = 0
+                                        for (s in slots) {
+                                            if (s.active && s.trackingId >= 0) {
+                                                ids[idx] = s.trackingId
+                                                xs[idx] = ((s.rawX - dev.minX) / spanX).coerceIn(0f, 1f)
+                                                ys[idx] = ((s.rawY - dev.minY) / spanY).coerceIn(0f, 1f)
+                                                idx++
+                                            }
+                                        }
+                                        hadActive = count > 0
+                                        try {
+                                            cb.onTouchFrame(android.os.SystemClock.uptimeMillis(), ids, xs, ys)
+                                        } catch (_: Throwable) {
+                                            running = false
+                                            break
+                                        }
+                                    }
+                                    if (!dev.hasSlots) {
+                                        for (s in slots) {
+                                            s.trackingId = -1
+                                            s.active = false
+                                        }
+                                        currentSlot = 0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pending = total - aligned
+                    if (pending > 0) System.arraycopy(buf, aligned, buf, 0, pending)
+                }
+            } finally {
+                try { android.system.Os.close(fd) } catch (_: Throwable) {}
+            }
         }
     }
 

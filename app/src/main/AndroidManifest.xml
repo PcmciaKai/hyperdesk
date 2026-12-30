@@ -19,6 +19,7 @@
 
         <activity
             android:name=".TouchpadActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
             android:exported="false"
             android:label="HyperDesk touchpad"
             android:launchMode="singleTask"

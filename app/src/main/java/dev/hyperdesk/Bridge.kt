@@ -2,11 +2,18 @@ package dev.hyperdesk
 
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.DataSpace
+import android.hardware.HardwareBuffer
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.view.Display
 import android.view.Gravity
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.SurfaceControl
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -20,15 +27,27 @@ import dev.hyperdesk.shell.ShellClient
  *
  * The window also keeps the monitor from mirroring the phone: Android does not mirror onto a display that has
  * content of its own.
+ *
+ * Frames from the virtual display are handed off zero-copy via [ImageReader] + [SurfaceControl.Transaction.setBuffer]
+ * so we can tag them with [DataSpace.DATASPACE_DISPLAY_P3] on wide-color external monitors. Otherwise, SurfaceFlinger
+ * composites sRGB buffers into a P3 client target when idle (narrowing saturation) while HWC scans out the raw buffer
+ * directly during mouse movement (restoring full saturation), causing visible color shifts whenever the cursor moves.
  */
 class Bridge(private val svc: DeskService, val monitor: Display, private val changed: () -> Unit) {
     private val ctx = svc.createDisplayContext(monitor)
         .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
     private val wm = ctx.getSystemService(WindowManager::class.java)
 
+    private val surfaceLock = Any()
+    private val targetDataSpace =
+        if (monitor.isWideColorGamut) DataSpace.DATASPACE_DISPLAY_P3 else DataSpace.DATASPACE_SRGB
+
     private var root: FrameLayout? = null
     private var message: TextView? = null
     private var surface: Surface? = null
+    private var imageReader: ImageReader? = null
+    private var bufferSc: SurfaceControl? = null
+    private var frameThread: HandlerThread? = null
     private var requesting = false
 
     /** The desktop display, once the helper has created it; -1 until then. */
@@ -39,8 +58,8 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     var isSecure = false
         private set
 
-    private val width get() = wm.maximumWindowMetrics.bounds.width()
-    private val height get() = wm.maximumWindowMetrics.bounds.height()
+    private val width get() = wm.maximumWindowMetrics.bounds.width().coerceAtLeast(1)
+    private val height get() = wm.maximumWindowMetrics.bounds.height().coerceAtLeast(1)
     private val dpi get() = ctx.resources.displayMetrics.densityDpi
 
     /** Highest refresh-rate mode that keeps the monitor's current physical resolution. */
@@ -56,34 +75,25 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     private fun addWindow() {
         val r = FrameLayout(ctx)
         r.setBackgroundColor(Color.BLACK)
-        val sv = SurfaceView(ctx)
-        // Above the window itself; while the desktop display has not drawn yet the surface is empty and the
-        // message below shows through.
-        sv.setZOrderOnTop(true)
-        sv.holder.setFormat(PixelFormat.RGBA_8888)
-        sv.holder.setFixedSize(width, height)
-        sv.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                surface = holder.surface
-                request()
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                surface = null
-                releaseDisplay()
-            }
-        })
         val msg = TextView(ctx).apply {
             setTextColor(0xFF9AA0A6.toInt())
             textSize = 22f
             gravity = Gravity.CENTER
         }
         r.addView(msg, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        r.addView(sv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         message = msg
         showStatus()
+
+        r.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                attachSurfacePipeline(r)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                teardownSurfacePipeline()
+                releaseDisplay()
+            }
+        })
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
@@ -110,15 +120,142 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
         }
     }
 
+    private fun attachSurfacePipeline(r: FrameLayout) {
+        if (root !== r || imageReader != null) return
+        val attached = r.rootSurfaceControl
+        if (attached == null) {
+            r.post { attachSurfacePipeline(r) }
+            return
+        }
+        val w = width
+        val h = height
+        val sc = SurfaceControl.Builder()
+            .setName("HyperDesk desktop")
+            .setOpaque(true)
+            .setHidden(true)
+            .build()
+        val reparent = attached.buildReparentTransaction(sc)
+        if (reparent == null) {
+            sc.release()
+            r.post { attachSurfacePipeline(r) }
+            return
+        }
+        reparent.setLayer(sc, 1)
+            .setPosition(sc, 0f, 0f)
+            .setCrop(sc, Rect(0, 0, w, h))
+            .setDataSpace(sc, targetDataSpace)
+            .apply()
+        reparent.close()
+
+        val ht = HandlerThread("HyperDesk-Bridge", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        val handler = Handler(ht.looper)
+        val reader = ImageReader.Builder(w, h)
+            .setMaxImages(4)
+            .setDefaultHardwareBufferFormat(HardwareBuffer.RGBA_8888)
+            .setUsage(HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_COMPOSER_OVERLAY)
+            .setDefaultDataSpace(targetDataSpace)
+            .build()
+
+        synchronized(surfaceLock) {
+            bufferSc = sc
+            frameThread = ht
+            imageReader = reader
+            surface = reader.surface
+        }
+        reader.setOnImageAvailableListener(::onFrame, handler)
+        request()
+    }
+
+    private fun onFrame(reader: ImageReader) {
+        synchronized(surfaceLock) {
+            if (reader !== imageReader) return
+            val sc = bufferSc ?: return
+            if (!sc.isValid) return
+            val image = try {
+                reader.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return
+
+            val hwBuf = image.hardwareBuffer
+            if (hwBuf == null) {
+                image.close()
+                return
+            }
+            val acquireFence = try {
+                image.fence
+            } catch (_: Throwable) {
+                null
+            }
+            var submitted = false
+            val t = SurfaceControl.Transaction()
+            try {
+                t.setBuffer(sc, hwBuf, acquireFence) { releaseFence ->
+                    try {
+                        if (releaseFence.isValid) image.fence = releaseFence
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { releaseFence.close() } catch (_: Throwable) {}
+                    }
+                    try { image.close() } catch (_: Throwable) {}
+                }
+                t.setDataSpace(sc, targetDataSpace)
+                t.setOpaque(sc, true)
+                t.setVisibility(sc, true)
+                t.apply()
+                submitted = true
+            } catch (_: Throwable) {
+            } finally {
+                t.close()
+                try { acquireFence?.close() } catch (_: Throwable) {}
+                try { hwBuf.close() } catch (_: Throwable) {}
+                if (!submitted) {
+                    try { image.close() } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
+
+    private fun teardownSurfacePipeline() {
+        val sc: SurfaceControl?
+        val reader: ImageReader?
+        val ht: HandlerThread?
+        synchronized(surfaceLock) {
+            sc = bufferSc
+            reader = imageReader
+            ht = frameThread
+            bufferSc = null
+            imageReader = null
+            frameThread = null
+            surface = null
+        }
+        if (sc != null) {
+            if (sc.isValid) {
+                try {
+                    val t = SurfaceControl.Transaction()
+                    t.setBuffer(sc, null)
+                    t.reparent(sc, null)
+                    t.apply()
+                    t.close()
+                } catch (_: Throwable) {
+                }
+            }
+            sc.release()
+        }
+        try { reader?.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+        try { reader?.close() } catch (_: Throwable) {}
+        ht?.quitSafely()
+    }
+
     fun stop() {
         releaseDisplay()
+        teardownSurfacePipeline()
         removeWindow()
     }
 
     private fun removeWindow() {
         root?.let { try { wm.removeViewImmediate(it) } catch (_: Exception) {} }
         root = null
-        surface = null
     }
 
     /** The helper has (re)connected: create the desktop display if we have somewhere to draw it. */
@@ -134,6 +271,7 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     fun displayLost() {
         displayId = -1
         isSecure = false
+        teardownSurfacePipeline()
         removeWindow()
         addWindow()
     }
@@ -146,9 +284,7 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
             requesting = false
             displayId = id
             isSecure = false
-            if (id > 0) {
-                ShellClient.request("display_secure") { r -> isSecure = r == "1" }
-            }
+            if (id > 0) ShellClient.request("display_secure") { r -> isSecure = r == "1" }
             showStatus(if (id <= 0) "HyperDesk could not create its desktop display." else null)
             changed()
         }

@@ -71,7 +71,7 @@ object ShizukuHelper {
         .daemon(true)
         .processNameSuffix("shell")
         .debuggable(BuildConfig.DEBUG)
-        .version(BuildConfig.VERSION_CODE)
+        .version(BuildConfig.VERSION_CODE * 100 + dev.hyperdesk.shell.ShellServer.VERSION)
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
