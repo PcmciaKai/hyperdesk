@@ -3,6 +3,7 @@ package dev.hyperdesk
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
@@ -181,6 +182,7 @@ class Decor(private val desk: Desk) {
 
     private fun remove(v: View) = try { wm.removeViewImmediate(v) } catch (_: Exception) {}
 
+    @SuppressLint("RtlHardcoded")
     private fun params(w: Int, h: Int, x: Int, y: Int, touchable: Boolean = true): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -270,7 +272,7 @@ class Decor(private val desk: Desk) {
         }
         // Re-laying out a window makes the system re-check every display (and, on HyperOS, reset the panel's
         // refresh rate), so only touch the handles when the window they belong to has really moved.
-        val key = frame(t!!)
+        val key = frame(t)
         if (key == handlesAt && handles.isNotEmpty()) return
         handlesAt = Rect(key)
         if (handles.isEmpty()) {
@@ -688,6 +690,7 @@ class BarPainter(private val d: Float) {
  * desktop: wallpaper wherever no window is, shadows, borders and title bars for the windows (clipped by
  * whatever is stacked above them), and every window transition.
  */
+@SuppressLint("ViewConstructor")
 class StageView(ctx: Context, private val painter: BarPainter, private val barH: Int, private val deskArea: () -> Rect) : View(ctx) {
     /** [plain] windows are not managed by us yet: keep the wallpaper off them but draw no chrome. */
     class Win(

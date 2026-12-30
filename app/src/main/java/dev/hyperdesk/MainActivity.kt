@@ -66,14 +66,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.aspectRatio
 import kotlin.math.roundToInt
 
@@ -86,6 +84,41 @@ object Sys {
     fun flagsOn(ctx: Context) = FLAGS.all { Settings.Global.getInt(ctx.contentResolver, it, 0) == 1 }
 
     fun enableFlags(ctx: Context) = FLAGS.forEach { Settings.Global.putInt(ctx.contentResolver, it, 1) }
+
+    /**
+     * Master On/Off switch for HyperDesk. When turned off, tears down any active desktop / bridge
+     * and disables `force_desktop_mode_on_external_displays` so Chromecast / TV mirroring works normally.
+     */
+    fun setEnabled(ctx: Context, enabled: Boolean) {
+        val app = ctx.applicationContext
+        Prefs.init(app)
+        Prefs.enabled = enabled
+        if (enabled) {
+            ShizukuHelper.init(app)
+            if (canWrite(app)) {
+                enableFlags(app)
+                ensureServiceBound(app)
+            } else if (ShellClient.connected) {
+                ShellClient.request("sh", "settings put global force_desktop_mode_on_external_displays 1; settings put global enable_freeform_support 1; settings put global force_resizable_activities 1")
+            }
+            if (!ShellClient.connected && ShizukuHelper.hasPermission()) {
+                ShizukuHelper.start(app, quiet = true)
+            }
+        } else {
+            if (canWrite(app)) {
+                Settings.Global.putInt(app.contentResolver, "force_desktop_mode_on_external_displays", 0)
+            } else if (ShellClient.connected) {
+                ShellClient.request("sh", "settings put global force_desktop_mode_on_external_displays 0")
+            }
+        }
+        val sync = Runnable { DeskService.instance?.syncDisplays() }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            sync.run()
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).post(sync)
+        }
+        HyperDeskTileService.requestUpdate(app)
+    }
 
     fun serviceOn(ctx: Context) =
         (Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "")
@@ -116,38 +149,16 @@ object Sys {
         }, 700)
     }
 
-    fun devOptionsOn(ctx: Context) = Settings.Global.getInt(ctx.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
-
-    fun wifiConnected(ctx: Context): Boolean {
-        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
-        return cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true }
-    }
-
     fun open(ctx: Context, action: String) {
         try { ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
     }
 
     fun monitor(ctx: Context): Display? = ctx.getSystemService(DisplayManager::class.java).displays
-        .firstOrNull { it.displayId != 0 && it.flags and Display.FLAG_PRESENTATION != 0 }
+        .firstOrNull { it.displayId != 0 && it.flags and Display.FLAG_PRESENTATION != 0 && it.flags and Display.FLAG_PRIVATE == 0 }
 }
 
 class MainActivity : ComponentActivity() {
     private var showGuide by mutableStateOf(false)
-    private val askNotifications = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
-        // With or without the permission the service runs; without it the code is typed in the app instead.
-        PairingService.start(this)
-        Sys.open(this, Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-    }
-
-    /** Start pairing: a notification takes the code while the system's pairing dialog stays open. */
-    private fun startPairing() {
-        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-            PairingService.start(this)
-            Sys.open(this, Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-        } else {
-            askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
     private var wallpaper by mutableIntStateOf(0)
     private var photoVersion by mutableIntStateOf(0)
     private var photoBusy by mutableStateOf(false)
@@ -159,13 +170,11 @@ class MainActivity : ComponentActivity() {
             val cr = applicationContext.contentResolver
             Wallpaper.executor.execute {
                 val ok = Wallpaper.importPhoto(cr, uri)
-                if (ok) {
-                    Prefs.wallpaper = -1
-                    DeskService.instance?.desk?.decor?.reloadWallpaper()
-                }
                 runOnUiThread {
                     photoBusy = false
                     if (ok) {
+                        Prefs.wallpaper = -1
+                        DeskService.instance?.desk?.decor?.reloadWallpaper()
                         wallpaper = -1
                         photoVersion++
                         photoError = ""
@@ -190,12 +199,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        ShizukuHelper.init(this)
         wallpaper = Prefs.wallpaper
         window.decorView.postDelayed({ Sys.ensureServiceBound(this) }, 2500)
         // Someone who already has everything working does not need the guide.
         if (!Prefs.onboarded && Sys.canWrite(this) && Sys.flagsOn(this) && Sys.serviceOn(this) && ShellClient.connected) Prefs.onboarded = true
-        // Installs from before pairing was recorded: find out quietly whether we are already paired.
-        if (!Prefs.paired) Adb.probe(this)
+        if (Prefs.enabled && ShizukuHelper.hasPermission() && !ShellClient.connected) {
+            ShizukuHelper.start(this, quiet = true)
+        }
         showGuide = !Prefs.onboarded || intent.getBooleanExtra("guide", false)
         setContent { DeskTheme { if (showGuide) SetupGuide() else SettingsScreen() } }
     }
@@ -207,12 +218,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        Adb.watchPairingPort(this)
-    }
-
-    override fun onStop() {
-        Adb.stopWatching(this)
-        super.onStop()
+        ShizukuHelper.refreshState()
+        if (Prefs.enabled && ShizukuHelper.hasPermission() && !ShellClient.connected) {
+            ShizukuHelper.start(this, quiet = true)
+        }
     }
 
     @OptIn(ExperimentalLayoutApi::class)
@@ -237,8 +246,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         var panelOff by remember { mutableStateOf(Prefs.panelOff) }
-        var scale by remember { mutableStateOf(Prefs.scale) }
-        var accent by remember { mutableStateOf(Prefs.accent) }
+        var scale by remember { mutableIntStateOf(Prefs.scale) }
+        var accent by remember { mutableIntStateOf(Prefs.accent) }
         var taskbarLeft by remember { mutableStateOf(Prefs.taskbarLeft) }
         var dockDnd by remember { mutableStateOf(Prefs.dockDnd) }
         var suppressVibration by remember { mutableStateOf(Prefs.suppressVibration) }
@@ -250,12 +259,15 @@ class MainActivity : ComponentActivity() {
             photoPreview = withContext(Dispatchers.IO) { Wallpaper.renderPhoto(480, 200)?.asImageBitmap() }
             photoChecked = true
         }
+        var enabled by remember { mutableStateOf(Prefs.enabled) }
         var autoTouchpad by remember { mutableStateOf(Prefs.autoTouchpad) }
         var autoKeyboard by remember { mutableStateOf(Prefs.autoKeyboard) }
         var notifications by remember { mutableStateOf(Prefs.notifications) }
-        var showPair by remember { mutableStateOf(false) }
-        var code by remember { mutableStateOf("") }
-        var port by remember { mutableStateOf("") }
+        var shizukuInstalled by remember { mutableStateOf(ShizukuHelper.isInstalled(this)) }
+        var shizukuUid by remember { mutableIntStateOf(ShizukuHelper.serverUid()) }
+        var isBridged by remember { mutableStateOf(DeskService.instance?.isBridged == true) }
+        var bridgeSecure by remember { mutableStateOf(DeskService.instance?.bridgeSecure == true) }
+        var phoneOnlyApps by remember { mutableStateOf(Prefs.phoneOnlyApps) }
         val canWrite = Sys.canWrite(this)
 
         var audioError by remember { mutableStateOf("") }
@@ -294,7 +306,7 @@ class MainActivity : ComponentActivity() {
             }
             try { am?.registerAudioDeviceCallback(cb, null) } catch (_: Exception) {}
             try { im?.registerInputDeviceListener(inputCb, null) } catch (_: Exception) {}
-            try { registerReceiver(usbRx, usbFilter, Context.RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
+            try { registerReceiver(usbRx, usbFilter, RECEIVER_NOT_EXPORTED) } catch (_: Exception) {}
             onDispose {
                 try { am?.unregisterAudioDeviceCallback(cb) } catch (_: Exception) {}
                 try { im?.unregisterInputDeviceListener(inputCb) } catch (_: Exception) {}
@@ -304,18 +316,25 @@ class MainActivity : ComponentActivity() {
 
         LaunchedEffect(Unit) {
             while (true) {
+                ShizukuHelper.refreshState()
+                enabled = Prefs.enabled
                 flags = Sys.flagsOn(this@MainActivity)
                 service = Sys.serviceOn(this@MainActivity)
                 monitor = Sys.monitor(this@MainActivity)?.let { d -> "${d.name} · ${d.mode.physicalWidth}×${d.mode.physicalHeight}" }
                 helper = ShellClient.connected
                 running = DeskService.instance != null
+                shizukuInstalled = ShizukuHelper.isInstalled(this@MainActivity)
+                shizukuUid = ShizukuHelper.serverUid()
+                isBridged = DeskService.instance?.isBridged == true
+                bridgeSecure = DeskService.instance?.bridgeSecure == true
+                phoneOnlyApps = Prefs.phoneOnlyApps
                 usbRoutingOff = Audio.usbRoutingDisabled(this@MainActivity)
                 delay(1000)
             }
         }
-        // Android picks a new pairing port every time its pairing dialog opens; fill it in when we see it.
-        LaunchedEffect(Adb.pairingPort) { if (Adb.pairingPort > 0) { port = Adb.pairingPort.toString(); showPair = true } }
-        LaunchedEffect(Adb.status) { if (Adb.status.startsWith("Not paired")) showPair = true }
+
+        val shizukuRunning = ShizukuHelper.binderAlive
+        val shizukuGranted = ShizukuHelper.permissionGranted
 
         Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
             Column(
@@ -329,16 +348,42 @@ class MainActivity : ComponentActivity() {
                     }
                     Pill("Setup guide") { showGuide = true }
                     Spacer(Modifier.width(10.dp))
-                    val ready = monitor != null && flags && service && running && helper
+                    val ready = enabled && monitor != null && flags && service && running && helper
+                    val badgeText = when {
+                        !enabled -> "Off"
+                        ready -> "Running"
+                        monitor == null -> "No monitor"
+                        else -> "Setup needed"
+                    }
                     Box(
                         Modifier.clip(CircleShape).background(if (ready) Color(0x334ADE80) else C.field).padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) { Label(if (ready) "Running" else if (monitor == null) "No monitor" else "Setup needed", 12.sp, if (ready) C.ok else C.dim, FontWeight.Medium) }
+                    ) { Label(badgeText, 12.sp, if (ready) C.ok else C.dim, FontWeight.Medium) }
+                }
+
+                Card("HyperDesk") {
+                    Toggle(
+                        "Enable HyperDesk",
+                        "Turn off to mirror your phone normally to a TV or Chromecast without desktop mode. Also available as a Quick Settings tile.",
+                        enabled,
+                    ) { next ->
+                        enabled = next
+                        Sys.setEnabled(this@MainActivity, next)
+                        flags = Sys.flagsOn(this@MainActivity)
+                    }
                 }
 
                 Card("Status") {
                     StatusRow("Monitor", monitor ?: "Not connected", monitor != null)
-                    StatusRow("Desktop mode", if (flags) "On" else "Off", flags) {
-                        if (!flags && canWrite) Pill("Turn on", accent = true) { Sys.enableFlags(this@MainActivity); flags = Sys.flagsOn(this@MainActivity) }
+                    StatusRow(
+                        "Desktop mode",
+                        when {
+                            !enabled -> "Off (HyperDesk is turned off)"
+                            flags -> "On"
+                            else -> "Off"
+                        },
+                        enabled && flags,
+                    ) {
+                        if (enabled && !flags && canWrite) Pill("Turn on", accent = true) { Sys.enableFlags(this@MainActivity); flags = Sys.flagsOn(this@MainActivity) }
                     }
                     // "On" in Android's settings is not the same as actually running: check the live service too.
                     val live = service && running
@@ -351,48 +396,50 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    StatusRow("Window helper", if (helper) "Connected" else if (Adb.working) "Starting…" else "Not running", helper) {
-                        if (!helper && !Adb.working) Pill("Start", accent = true) { Adb.start(this@MainActivity) }
+                    val shizukuMode = when (shizukuUid) {
+                        0 -> "Root"
+                        2000 -> "ADB"
+                        else -> ""
+                    }
+                    val shizukuLabel = when {
+                        !shizukuInstalled -> "Not installed"
+                        !shizukuRunning -> "Not running"
+                        !shizukuGranted -> "Permission needed"
+                        shizukuMode.isNotEmpty() -> "Authorized ($shizukuMode)"
+                        else -> "Authorized"
+                    }
+                    StatusRow("Shizuku", shizukuLabel, shizukuRunning && shizukuGranted) {
+                        when {
+                            !shizukuInstalled -> Pill("Get Shizuku", accent = true) { ShizukuHelper.openShizuku(this@MainActivity) }
+                            !shizukuRunning -> Pill("Open Shizuku", accent = true) { ShizukuHelper.openShizuku(this@MainActivity) }
+                            !shizukuGranted -> Pill("Authorize", accent = true) { ShizukuHelper.requestPermission(this@MainActivity) }
+                        }
+                    }
+                    StatusRow("Window helper", if (helper) "Connected" else if (ShizukuHelper.working) "Connecting…" else "Not running", helper) {
+                        if (!helper && !ShizukuHelper.working) {
+                            Pill("Start", accent = shizukuRunning && shizukuGranted) { ShizukuHelper.start(this@MainActivity) }
+                        } else if (helper && ShellClient.viaShizuku && !ShizukuHelper.working) {
+                            Pill("Restart") { ShizukuHelper.restart(this@MainActivity) }
+                        }
                     }
                     if (!helper) {
                         Label(
                             "The helper moves, resizes and closes windows and keeps the mouse on the monitor. HyperDesk starts it through " +
-                                "the phone's own Wireless debugging, so no computer is needed. It needs Wi-Fi, and pairing once.",
-                            13.sp, C.dim, maxLines = 5,
+                                "Shizuku, so no Wi-Fi connection or computer is needed.",
+                            13.sp, C.dim, maxLines = 4,
                         )
                     }
-                    if (Adb.status.isNotEmpty() && !helper) Label(Adb.status, 13.sp, C.accent, maxLines = 4)
-                    if (!helper && (showPair || Adb.pairingPort > 0)) {
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF0B0C0E)).padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Label("Pair once", 14.sp, C.text, FontWeight.Medium)
-                            Label(
-                                "1. Open Developer options → Wireless debugging → Pair device with pairing code, and leave that dialog open " +
-                                    "(use split screen, a floating window, or the other display).\n2. Type the six-digit code here. The port fills in by itself.",
-                                13.sp, C.dim, maxLines = 6,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Field(code, "Pairing code", Modifier.weight(1f)) { code = it.filter(Char::isDigit).take(6) }
-                                Field(port, "Port", Modifier.width(110.dp)) { port = it.filter(Char::isDigit).take(5) }
-                                Pill("Pair", accent = code.length == 6 && port.isNotEmpty()) {
-                                    val p = port.toIntOrNull()
-                                    if (code.length == 6 && p != null) Adb.pair(this@MainActivity, p, code)
-                                }
-                            }
-                            Pill("Open Developer options") {
-                                try { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
-                            }
+                    if (ShizukuHelper.status.isNotEmpty() && !helper) Label(ShizukuHelper.status, 13.sp, C.accent, maxLines = 4)
+                    if (ShizukuHelper.needsSecurityToggle && !canWrite) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Pill("Open Developer options") { Sys.open(this@MainActivity, Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
                         }
-                    } else if (!helper) {
-                        Pill("Pair with Wireless debugging") { showPair = true }
                     }
-                    val incomplete = !canWrite || !flags || !(service && running) || !helper
-                    if (incomplete && Prefs.paired && !Adb.working) {
-                        Pill("Finish setup", accent = true) { Adb.provision(this@MainActivity) }
-                    } else if (!canWrite && !Prefs.paired) {
-                        Label("HyperDesk has not been set up yet. The setup guide does it in three steps, without a computer.", 13.sp, C.dim, maxLines = 3)
+                    val incomplete = !canWrite || (enabled && !flags) || !(service && running) || !helper
+                    if (incomplete && shizukuRunning && shizukuGranted && !ShizukuHelper.working) {
+                        Pill("Finish setup", accent = true) { ShizukuHelper.provision(this@MainActivity) }
+                    } else if (!canWrite && (!shizukuRunning || !shizukuGranted)) {
+                        Label("HyperDesk has not been set up yet. Open the setup guide to connect with Shizuku in two quick steps.", 13.sp, C.dim, maxLines = 3)
                         Pill("Open setup guide", accent = true) { showGuide = true }
                     }
                 }
@@ -480,6 +527,33 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     Label("Larger sizes make text and controls bigger in every app on the monitor. Needs the window helper.", 13.sp, C.dim, maxLines = 3)
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+                    Label("Protected apps (banking & password managers)", 15.sp, C.text)
+                    Label(
+                        when {
+                            isBridged && bridgeSecure ->
+                                "Secure virtual display is active via Root Shizuku — protected apps can render directly on the monitor."
+                            else ->
+                                "Apps that block screen capture (FLAG_SECURE) appear black on non-root virtual displays. " +
+                                    "Right-click any app icon or window title bar to choose “Always open on phone”, enable “Allow screen capture” inside Bitwarden, or run Shizuku with root."
+                        },
+                        13.sp,
+                        if (isBridged && bridgeSecure) C.ok else C.dim,
+                        maxLines = 5,
+                    )
+                    if (phoneOnlyApps.isNotEmpty()) {
+                        Label("Always open on phone (tap to remove)", 13.sp, C.dim)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            phoneOnlyApps.sorted().forEach { pkg ->
+                                val name = Apps.get(this@MainActivity, pkg)?.label ?: pkg
+                                Pill("$name ×") {
+                                    val next = phoneOnlyApps - pkg
+                                    Prefs.phoneOnlyApps = next
+                                    phoneOnlyApps = next
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Card("Sound") {
@@ -523,9 +597,19 @@ class MainActivity : ComponentActivity() {
                     }
                     if (Audio.unregisteredUsb.isNotEmpty()) {
                         Label(
-                            "Detected over USB (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output.",
-                            13.sp, C.dim, maxLines = 3,
+                            "Detected over USB (${Audio.unregisteredUsb.joinToString()}), but Android did not register it as an audio output (often caused by a USB webcam sharing the same hub).",
+                            13.sp, C.dim, maxLines = 4,
                         )
+                        if (helper && Audio.helperSupported) {
+                            Pill("Reconnect USB audio", accent = true) {
+                                audioError = ""
+                                Audio.recoverUsbAudio(this@MainActivity) { ok ->
+                                    if (!ok && Audio.unregisteredUsb.isNotEmpty()) {
+                                        audioError = "Could not register USB audio interface from ALSA."
+                                    }
+                                }
+                            }
+                        }
                     }
                     Toggle(
                         "Prefer USB audio while docked",
@@ -812,36 +896,28 @@ class MainActivity : ComponentActivity() {
         var service by remember { mutableStateOf(Sys.serviceOn(this) && DeskService.instance != null) }
         var helper by remember { mutableStateOf(ShellClient.connected) }
         var monitor by remember { mutableStateOf(Sys.monitor(this) != null) }
-        var devOptions by remember { mutableStateOf(Sys.devOptionsOn(this)) }
-        var wifi by remember { mutableStateOf(Sys.wifiConnected(this)) }
-        var wireless by remember { mutableStateOf(Adb.wirelessOn(this)) }
-        var paired by remember { mutableStateOf(Prefs.paired) }
-        var code by remember { mutableStateOf("") }
-        var port by remember { mutableStateOf("") }
-        var manual by remember { mutableStateOf(false) }
+        var shizukuInstalled by remember { mutableStateOf(ShizukuHelper.isInstalled(this)) }
         var computer by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
             while (true) {
+                ShizukuHelper.refreshState()
                 canWrite = Sys.canWrite(this@MainActivity)
                 flags = Sys.flagsOn(this@MainActivity)
                 service = Sys.serviceOn(this@MainActivity) && DeskService.instance != null
                 helper = ShellClient.connected
                 monitor = Sys.monitor(this@MainActivity) != null
-                devOptions = Sys.devOptionsOn(this@MainActivity)
-                wifi = Sys.wifiConnected(this@MainActivity)
-                wireless = Adb.wirelessOn(this@MainActivity)
-                paired = Prefs.paired
+                shizukuInstalled = ShizukuHelper.isInstalled(this@MainActivity)
                 delay(700)
             }
         }
-        LaunchedEffect(Adb.pairingPort) { if (Adb.pairingPort > 0) port = Adb.pairingPort.toString() }
 
+        val shizukuRunning = ShizukuHelper.binderAlive
+        val shizukuGranted = ShizukuHelper.permissionGranted
+        val shizukuReady = shizukuRunning && shizukuGranted
         val all = canWrite && flags && service && helper
-        val titles = listOf("Welcome", "Wireless debugging", "Pair", "Finish")
-        val done = listOf(true, (devOptions && wireless) || paired || all, paired || all, all)
+        val titles = listOf("Welcome", "Shizuku", "Finish")
+        val done = listOf(true, shizukuReady || all, all)
         fun finish() { Prefs.onboarded = true; showGuide = false }
-        // Pairing succeeded (here or from the notification): move on to the last step by itself.
-        LaunchedEffect(paired) { if (paired && step == 2) step = 3 }
 
         Box(Modifier.fillMaxSize().background(Color(0xFF0D0F12)).systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 640.dp).fillMaxSize().padding(22.dp)) {
@@ -867,92 +943,68 @@ class MainActivity : ComponentActivity() {
                             GuideCard {
                                 Bullet("A monitor connected to the phone's USB-C port, directly or through a dock.")
                                 Bullet("A mouse and keyboard are optional. Without them, the phone becomes the touchpad and keyboard.")
-                                Bullet("Wi-Fi, for setup and after each restart of the phone. No computer is needed.")
+                                Bullet("Shizuku, so HyperDesk can manage windows and settings without needing a Wi-Fi connection or a computer.")
                             }
-                            Label("Setup is three short steps, all on this phone: switch on Wireless debugging, type one code, and HyperDesk does the rest.", 14.sp, C.dim, maxLines = 5)
+                            Label("Setup takes two short steps: authorize HyperDesk in Shizuku, and HyperDesk configures the rest automatically.", 14.sp, C.dim, maxLines = 5)
                         }
                         1 -> {
-                            GuideTitle("Switch on Wireless debugging", "HyperDesk sets itself up through the phone's own debugging connection. Nothing leaves the phone.")
+                            GuideTitle("Connect with Shizuku", "HyperDesk runs its window helper through Shizuku. Once Shizuku is running, HyperDesk works completely offline.")
                             GuideCard {
-                                GuideStatus(devOptions, "Developer options are unlocked", "Developer options are locked")
-                                if (!devOptions) {
-                                    Label("Open About phone and tap “OS version” seven times.", 13.sp, C.dim, maxLines = 3)
-                                    Pill("Open About phone", accent = true) { Sys.open(this@MainActivity, Settings.ACTION_DEVICE_INFO_SETTINGS) }
+                                GuideStatus(shizukuInstalled, "Shizuku is installed", "Shizuku is not installed")
+                                if (!shizukuInstalled) {
+                                    Label("Install Shizuku from the Play Store or GitHub, then start its service.", 13.sp, C.dim, maxLines = 3)
+                                    Pill("Get Shizuku", accent = true) { ShizukuHelper.openShizuku(this@MainActivity) }
                                 }
-                                GuideStatus(wifi, "Wi-Fi is connected", "Wi-Fi is not connected")
-                                if (!wifi) Pill("Open Wi-Fi settings") { Sys.open(this@MainActivity, Settings.ACTION_WIFI_SETTINGS) }
-                                GuideStatus(wireless, "Wireless debugging is on", "Wireless debugging is off")
-                                if (!wireless && devOptions) {
-                                    Label("In Developer options, turn on “Wireless debugging” and allow it for this network.", 13.sp, C.dim, maxLines = 3)
-                                    Pill("Open Developer options", accent = true) { Sys.open(this@MainActivity, Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
+                                GuideStatus(shizukuRunning, "Shizuku service is running", "Shizuku service is not running")
+                                if (shizukuInstalled && !shizukuRunning) {
+                                    Label("Open Shizuku and start it (via Wireless debugging, ADB or root), then return here.", 13.sp, C.dim, maxLines = 3)
+                                    Pill("Open Shizuku", accent = true) { ShizukuHelper.openShizuku(this@MainActivity) }
+                                }
+                                GuideStatus(shizukuGranted, "HyperDesk is authorized", "Permission not granted yet")
+                                if (shizukuRunning && !shizukuGranted) {
+                                    Label("Grant HyperDesk permission to start its window helper via Shizuku.", 13.sp, C.dim, maxLines = 3)
+                                    Pill("Authorize HyperDesk", accent = true) { ShizukuHelper.requestPermission(this@MainActivity) }
                                 }
                             }
-                            if (paired) Label("Already paired, so HyperDesk can switch Wireless debugging on by itself from now on.", 13.sp, C.dim, maxLines = 3)
-                        }
-                        2 -> {
-                            GuideTitle("Pair HyperDesk with this phone", "One six-digit code, typed once. You will not need to do this again.")
-                            GuideStatus(paired, "Paired", if (Adb.working) "Pairing…" else "Not paired yet")
-                            if (!paired) {
-                                GuideCard {
-                                    Bullet("Tap the button below. Developer options opens and a HyperDesk notification appears.")
-                                    Bullet("Open Wireless debugging → “Pair device with pairing code”.")
-                                    Bullet("Pull down the notifications and type the code into the HyperDesk one. Leave the pairing dialog open while you do.")
-                                    Pill("Start pairing", accent = true) { startPairing() }
-                                }
-                                if (Adb.status.isNotEmpty()) Label(Adb.status, 13.sp, C.accent, maxLines = 4)
-                                HoverBox(Modifier.height(34.dp), onClick = { manual = !manual }) {
-                                    Label(if (manual) "Hide" else "Type the code here instead", 13.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp))
-                                }
-                                if (manual) GuideCard {
-                                    Label("Keep the pairing dialog visible in split screen or a floating window. The port fills in by itself.", 13.sp, C.dim, maxLines = 3)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Field(code, "Pairing code", Modifier.weight(1f)) { code = it.filter(Char::isDigit).take(6) }
-                                        Field(port, "Port", Modifier.width(110.dp)) { port = it.filter(Char::isDigit).take(5) }
-                                        Pill("Pair", accent = code.length == 6 && port.isNotEmpty()) {
-                                            val p = port.toIntOrNull()
-                                            if (code.length == 6 && p != null) Adb.pair(this@MainActivity, p, code)
-                                        }
-                                    }
-                                }
-                                HoverBox(Modifier.height(34.dp), onClick = { computer = !computer }) {
-                                    Label(if (computer) "Hide" else "Use a computer instead", 13.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp))
-                                }
-                                if (computer) GuideCard {
-                                    Label("With the phone connected to a computer that has adb, run this once. HyperDesk can then switch on desktop mode and its taskbar itself; the helper is started with scripts/start-helper.sh from the HyperDesk repository.", 13.sp, C.dim, maxLines = 3)
-                                    Code("adb shell pm grant dev.hyperdesk android.permission.WRITE_SECURE_SETTINGS")
-                                }
+                            if (ShizukuHelper.status.isNotEmpty()) Label(ShizukuHelper.status, 13.sp, C.accent, maxLines = 4)
+                            HoverBox(Modifier.height(34.dp), onClick = { computer = !computer }) {
+                                Label(if (computer) "Hide" else "Use a computer instead", 13.sp, C.dim, modifier = Modifier.padding(horizontal = 8.dp))
+                            }
+                            if (computer) GuideCard {
+                                Label("With the phone connected to a computer that has adb, run this once. HyperDesk can then switch on desktop mode and its taskbar itself; the helper can be started with scripts/start-helper.sh from the HyperDesk repository.", 13.sp, C.dim, maxLines = 4)
+                                Code("adb shell pm grant dev.hyperdesk android.permission.WRITE_SECURE_SETTINGS")
                             }
                         }
                         else -> {
                             // Run the automatic part once on arriving here, if there is anything left to do.
-                            LaunchedEffect(Unit) { if (!all && paired && !Adb.working) Adb.provision(this@MainActivity) }
+                            LaunchedEffect(Unit) { if (!all && shizukuReady && !ShizukuHelper.working) ShizukuHelper.provision(this@MainActivity) }
                             GuideTitle(
-                                if (all) "You're set" else if (Adb.working) "Finishing up" else "Almost there",
+                                if (all) "You're set" else if (ShizukuHelper.working) "Finishing up" else "Almost there",
                                 if (all) "Connect a monitor and the desktop appears on it."
-                                else if (Adb.working) "HyperDesk is setting itself up. This takes a few seconds."
+                                else if (ShizukuHelper.working) "HyperDesk is setting itself up via Shizuku. This takes a few seconds."
                                 else "Something is not finished yet. Try again, or go back a step.",
                             )
                             GuideCard {
-                                val live = Adb.steps
+                                val live = ShizukuHelper.steps
                                 if (live.isNotEmpty() && !all) {
                                     live.forEach { st -> GuideStatus(st.state == 2, st.label, st.label + if (st.state == 1) " …" else if (st.state == 3) " — failed" else "") }
                                 } else {
                                     GuideStatus(canWrite, "Permission to change settings", "Permission to change settings — missing")
                                     GuideStatus(flags, "Desktop mode", "Desktop mode — off")
                                     GuideStatus(service, "Taskbar service", "Taskbar service — not running")
-                                    GuideStatus(helper, "Window helper", "Window helper — not running")
+                                    GuideStatus(helper, "Window helper (Shizuku)", "Window helper — not running")
                                 }
                                 GuideStatus(monitor, "Monitor connected", "No monitor connected yet")
                             }
-                            if (!all && !Adb.working) {
-                                if (Adb.status.isNotEmpty()) Label(Adb.status, 13.sp, C.accent, maxLines = 5)
-                                if (Adb.needsSecurityToggle) GuideCard {
+                            if (!all && !ShizukuHelper.working) {
+                                if (ShizukuHelper.status.isNotEmpty()) Label(ShizukuHelper.status, 13.sp, C.accent, maxLines = 5)
+                                if (ShizukuHelper.needsSecurityToggle) GuideCard {
                                     Label("One more switch on Xiaomi phones", 14.sp, C.text, FontWeight.Medium)
                                     Bullet("In Developer options, turn on “USB debugging (Security settings)”. The phone asks you to sign in to a Mi account and confirm three warnings.")
                                     Pill("Open Developer options") { Sys.open(this@MainActivity, Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) }
                                 }
-                                Pill(if (paired) "Try again" else "Go back and pair", accent = true) {
-                                    if (paired) Adb.provision(this@MainActivity) else step = 2
+                                Pill(if (shizukuReady) "Try again" else "Go back to Shizuku", accent = true) {
+                                    if (shizukuReady) ShizukuHelper.provision(this@MainActivity) else step = 1
                                 }
                             }
                             if (all) {
@@ -970,7 +1022,7 @@ class MainActivity : ComponentActivity() {
                                     Bullet("Meta opens the start menu, Alt+Tab switches windows, Meta+F is full screen.")
                                     Bullet("Drag a title bar to an edge to snap; right-click it for every layout.")
                                     Bullet("No mouse? The phone turns into a touchpad when the monitor connects.")
-                                    Bullet("After restarting the phone, HyperDesk needs Wi-Fi once to start its helper again.")
+                                    Bullet("As long as Shizuku is running, HyperDesk connects offline without needing Wi-Fi.")
                                 }
                             }
                         }
@@ -1040,18 +1092,6 @@ class MainActivity : ComponentActivity() {
         ) {
             Label(title.uppercase(), 11.sp, C.dim, FontWeight.SemiBold)
             content()
-        }
-    }
-
-    @Composable
-    private fun Field(value: String, hint: String, modifier: Modifier, onChange: (String) -> Unit) {
-        Box(modifier.clip(RoundedCornerShape(10.dp)).background(C.field).padding(horizontal = 12.dp, vertical = 11.dp)) {
-            if (value.isEmpty()) Label(hint, 14.sp, C.dim)
-            BasicTextField(
-                value, onChange, Modifier.fillMaxWidth(), singleLine = true,
-                textStyle = TextStyle(color = C.text, fontSize = 14.sp, fontFamily = FontFamily.Monospace),
-                cursorBrush = SolidColor(C.accent), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            )
         }
     }
 

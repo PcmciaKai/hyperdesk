@@ -84,6 +84,6 @@ object Search {
         return try {
             val v = expr()
             if (i != s.length || v.isNaN() || v.isInfinite()) null else v
-        } catch (e: Exception) { null }
+        } catch (_: Exception) { null }
     }
 }

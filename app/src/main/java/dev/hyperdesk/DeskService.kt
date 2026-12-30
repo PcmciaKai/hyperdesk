@@ -21,6 +21,9 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
     /** On Android 17 the desk runs on a desktop display that this bridge shows on the monitor. */
     private var bridge: Bridge? = null
 
+    val isBridged: Boolean get() = bridge != null
+    val bridgeSecure: Boolean get() = bridge?.isSecure == true
+
     private val packages = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context, i: android.content.Intent) {
             Apps.load(this@DeskService, changed = i.data?.schemeSpecificPart) { handler.post { desk?.refresh() } }
@@ -36,8 +39,10 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
     private val tick = object : Runnable {
         override fun run() {
             desk?.refresh()
-            // No helper yet (fresh boot, or it was killed): start it through Wireless debugging, quietly.
-            if ((desk != null || bridge != null) && !ShellClient.connected) Adb.start(this@DeskService, quiet = true)
+            // No helper yet (fresh boot, or it was killed): bind it quietly through Shizuku.
+            if (Prefs.enabled && (desk != null || bridge != null) && !ShellClient.connected) {
+                ShizukuHelper.start(this@DeskService, quiet = true)
+            }
             handler.postDelayed(this, 2500)
         }
     }
@@ -45,6 +50,7 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
     override fun onServiceConnected() {
         instance = this
         Prefs.init(this)
+        ShizukuHelper.init(this)
         Apps.load(this)
         dm = getSystemService(DisplayManager::class.java)
         dm.registerDisplayListener(this, handler)
@@ -83,6 +89,17 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
     private fun needsBridge() = android.os.Build.VERSION.SDK_INT >= 37
 
     fun syncDisplays() {
+        if (!Prefs.enabled) {
+            handler.removeCallbacks(tick)
+            desk?.stop()
+            desk = null
+            bridge?.stop()
+            bridge = null
+            Vibration.restore()
+            HyperDeskTileService.requestUpdate(this)
+            TouchpadActivity.onDeskChanged()
+            return
+        }
         val monitor = dm.displays.firstOrNull(::isDesktopDisplay)
         if (bridge != null && bridge?.monitor?.displayId != monitor?.displayId) {
             bridge?.stop()
@@ -109,6 +126,8 @@ class DeskService : AccessibilityService(), DisplayManager.DisplayListener {
         } else {
             Vibration.restore()
         }
+        HyperDeskTileService.requestUpdate(this)
+        TouchpadActivity.onDeskChanged()
     }
 
     /** A click just landed somewhere on the monitor: re-read the window stack now and a few frames later. */

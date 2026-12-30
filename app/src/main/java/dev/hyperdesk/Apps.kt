@@ -47,7 +47,7 @@ object Apps {
                         known[pkg] ?: try {
                             val ai = pm.getApplicationInfo(pkg, 0)
                             AppEntry(pkg, pm.getApplicationLabel(ai).toString(), pm.getApplicationIcon(ai))
-                        } catch (e: Exception) { null }
+                        } catch (_: Exception) { null }
                     }
                     .sortedBy { it.label.lowercase() }
                 synchronized(byPkg) {

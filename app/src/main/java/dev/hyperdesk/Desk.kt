@@ -1,5 +1,6 @@
 package dev.hyperdesk
 
+import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import dev.hyperdesk.shell.ShellClient
 import dev.hyperdesk.shell.Task
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import android.view.Gravity
@@ -214,7 +216,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     // Alt+Tab switcher
     var switcher by mutableStateOf(listOf<Task>())
         private set
-    var switcherIndex by mutableStateOf(0)
+    var switcherIndex by mutableIntStateOf(0)
         private set
     val switcherOpen get() = switcher.isNotEmpty()
     private val switcherWin = OverlayWindow(this, focusable = false, touchable = false) { SwitcherContent(this) }
@@ -285,6 +287,8 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     private var audioPickedManually = false
     private var manualAudioId = -1
     private var audioRegistered = false
+    private var usbAudioRxRegistered = false
+    private var lastRecoveredUsbKey = ""
     private val audioSync = Runnable { syncAudio() }
     private val audioCallback = object : android.media.AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) = scheduleAudioSync(450)
@@ -296,13 +300,31 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             scheduleAudioSync(450)
         }
     }
+    private val usbAudioReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            lastRecoveredUsbKey = ""
+            scheduleAudioSync(700)
+        }
+    }
 
     private fun startAudio() {
         stopped = false
+        lastRecoveredUsbKey = ""
         if (!audioRegistered) {
             try {
                 svc.getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(audioCallback, ui)
                 audioRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        if (!usbAudioRxRegistered) {
+            try {
+                val f = android.content.IntentFilter().apply {
+                    addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                    addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+                }
+                svc.registerReceiver(usbAudioReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+                usbAudioRxRegistered = true
             } catch (_: Exception) {
             }
         }
@@ -319,8 +341,16 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             }
             audioRegistered = false
         }
+        if (usbAudioRxRegistered) {
+            try {
+                svc.unregisterReceiver(usbAudioReceiver)
+            } catch (_: Exception) {
+            }
+            usbAudioRxRegistered = false
+        }
         audioPickedManually = false
         manualAudioId = -1
+        lastRecoveredUsbKey = ""
         if (Prefs.audioManaged) Audio.clear(svc)
     }
 
@@ -330,18 +360,39 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         ui.postDelayed(audioSync, delayMs)
     }
 
-    /** Pin a connected USB audio interface as preferred for media so HDMI/DP audio from the monitor does not steal sound. */
+    /**
+     * Pin a connected USB audio interface as preferred for media so HDMI/DP audio or a USB webcam
+     * on the same hub does not steal sound. If a webcam displaced a real USB audio interface from
+     * Android's AudioManager, recover the interface from ALSA first.
+     */
     private fun syncAudio() {
         if (stopped) return
         Audio.refresh(svc) { list ->
             if (stopped || !ShellClient.connected || !Audio.helperSupported || !Prefs.preferUsbAudio || audioPickedManually) return@refresh
-            val usb = list.firstOrNull { it.isUsb } ?: return@refresh
-            if (list.any { it.isUsb && it.preferred }) return@refresh
-            val wasOnUsb = list.any { it.isUsb && it.active }
+            if (Audio.unregisteredUsb.isNotEmpty()) {
+                val key = Audio.usbTopologyKey(svc)
+                if (key != lastRecoveredUsbKey) {
+                    lastRecoveredUsbKey = key
+                    Audio.recoverUsbAudio(svc) {
+                        if (!stopped) scheduleAudioSync(150)
+                    }
+                    return@refresh
+                }
+            }
+            val usb = list.firstOrNull { it.isUsb && !it.isWebcam }
+            if (usb == null) {
+                // Never leave media audio pinned to a USB webcam.
+                if (Prefs.audioManaged && list.any { it.isWebcam && it.preferred }) {
+                    Audio.clear(svc)
+                }
+                return@refresh
+            }
+            if (list.any { it.isUsb && !it.isWebcam && it.preferred }) return@refresh
+            val wasOnRealUsb = list.any { it.isUsb && !it.isWebcam && it.active }
             Audio.select(svc, usb) { ok ->
                 if (stopped) return@select
                 val nowActive = Audio.outputs.any { it.id == usb.id && it.active }
-                if (ok && nowActive && !wasOnUsb) toast("Sound → ${usb.label}")
+                if (ok && nowActive && !wasOnRealUsb) toast("Sound → ${usb.label}")
             }
         }
     }
@@ -597,7 +648,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
                 android.provider.Settings.Secure.putInt(cr, "disable_decoration_dot", 0)
                 Prefs.dotsManaged = false
             }
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             android.util.Log.w("HyperDesk", "cannot change disable_decoration_dot (grant WRITE_SECURE_SETTINGS)")
         }
     }
@@ -637,6 +688,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         menuOpen = false
     }
 
+    @SuppressLint("RtlHardcoded")
     fun showPopup(anchorX: Int, items: List<MenuItem>) {
         dismissPopup()
         hideTip()
@@ -702,7 +754,13 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     fun openNotification(n: Notif) {
         dismissNotifToast()
         hideQuick()
-        if (!Notifs.open(svc, n, id)) launch(n.pkg)
+        val targetDisplay = if (n.pkg in Prefs.phoneOnlyApps) {
+            if (panelOff) setPanel(true, userInitiated = true)
+            0
+        } else {
+            id
+        }
+        if (!Notifs.open(svc, n, targetDisplay)) launch(n.pkg)
         Notifs.dismiss(n)
         svc.scheduleRefresh(200)
     }
@@ -770,6 +828,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
 
     private val hideToast = Runnable { toastWin.hide() }
 
+    @SuppressLint("RtlHardcoded")
     fun showTip(anchorX: Int, text: String, pkg: String? = null) {
         hideTip()
         if (popup != null || menuOpen) return
@@ -838,12 +897,17 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         } else if (t == null) {
             items += MenuItem("Open") { launch(e.pkg) }
         }
+        val phoneOnly = e.pkg in Prefs.phoneOnlyApps
+        items += MenuItem(if (phoneOnly) "Open on monitor again" else "Always open on phone") {
+            togglePhoneOnly(e.pkg, t)
+        }
         items += MenuItem(if (e.pinned) "Unpin from taskbar" else "Pin to taskbar") { togglePin(e.pkg) }
         if (t != null && helper) items += MenuItem("Close", danger = true) { close(t) }
         return items
     }
 
     /** Right-click on a title bar: the window's own menu, with every snap layout. */
+    @SuppressLint("RtlHardcoded")
     fun showWindowMenu(x: Int, y: Int, t: Task) {
         val items = ArrayList<MenuItem>()
         items += MenuItem(if (isMaximized(t.bounds)) "Restore size" else "Maximize") { toggleMaximize(t) }
@@ -852,6 +916,10 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
         for ((name, r) in layouts()) items += MenuItem(name) { rememberNormal(t, t.bounds); place(t, r) }
         items += MenuItem("New window") { newWindow(t.pkg) }
         items += MenuItem("Move to phone screen") { moveToPhone(t) }
+        val phoneOnly = t.pkg in Prefs.phoneOnlyApps
+        items += MenuItem(if (phoneOnly) "Open on monitor again" else "Always open on phone") {
+            togglePhoneOnly(t.pkg, t)
+        }
         items += MenuItem("Close", danger = true) { close(t) }
         dismissPopup()
         hideTip()
@@ -1113,6 +1181,10 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
 
     fun launch(pkg: String) {
         hideMenu()
+        if (pkg in Prefs.phoneOnlyApps) {
+            launchOnPhone(pkg)
+            return
+        }
         tasks.firstOrNull { it.pkg == pkg }?.let { activate(it); return }
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1127,6 +1199,38 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
             android.util.Log.w("HyperDesk", "launch $pkg failed", e)
         }
         svc.scheduleRefresh(150)
+    }
+
+    private fun launchOnPhone(pkg: String) {
+        val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (panelOff) setPanel(true, userInitiated = true)
+        val opts = ActivityOptions.makeBasic()
+        opts.launchDisplayId = 0
+        try {
+            svc.startActivity(intent, opts.toBundle())
+            val name = Apps.get(ctx, pkg)?.label ?: pkg
+            toast("Opened $name on phone")
+        } catch (e: Exception) {
+            android.util.Log.w("HyperDesk", "launchOnPhone $pkg failed", e)
+        }
+    }
+
+    private fun togglePhoneOnly(pkg: String, runningTask: Task?) {
+        val cur = Prefs.phoneOnlyApps
+        val name = Apps.get(ctx, pkg)?.label ?: pkg
+        if (pkg in cur) {
+            Prefs.phoneOnlyApps = cur - pkg
+            toast("$name will open on the monitor")
+        } else {
+            Prefs.phoneOnlyApps = cur + pkg
+            if (runningTask != null && helper) {
+                moveToPhone(runningTask)
+                toast("$name → phone screen (always)")
+            } else {
+                toast("$name will open on the phone")
+            }
+        }
     }
 
     /** Taskbar click: open the app, bring it forward, step through its windows, or minimize it if it is already in front. */
@@ -1190,6 +1294,7 @@ class Desk(val svc: DeskService, val display: Display, val captureId: Int = disp
     fun restoreSize(t: Task) = place(t, restore.remove(t.id) ?: Prefs.bounds(t.pkg) ?: defaultBounds())
 
     fun moveToPhone(t: Task) {
+        if (panelOff) setPanel(true, userInitiated = true)
         ShellClient.request("move", t.id, 0)
         svc.scheduleRefresh(400)
     }

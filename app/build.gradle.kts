@@ -14,7 +14,7 @@ val latestTag: String = providers.exec {
 }.standardOutput.asText.getOrElse("").trim().removePrefix("v")
 
 val appVersionName: String = providers.gradleProperty("appVersionName").orNull
-    ?: (latestTag.ifEmpty { "0.0.0" } + "-dev")
+    ?: (latestTag.ifEmpty { "0.2.0" } + "-dev")
 
 fun versionCodeOf(name: String): Int {
     val v = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(name)?.groupValues ?: return 1
@@ -29,7 +29,11 @@ fun versionCodeOf(name: String): Int {
 
 android {
     namespace = "dev.hyperdesk"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "dev.hyperdesk"
@@ -38,9 +42,6 @@ android {
         versionName = appVersionName
         versionCode = providers.gradleProperty("appVersionCode").orNull?.toInt() ?: versionCodeOf(appVersionName)
         buildConfigField("String", "REPO", "\"3ig/hyperdesk\"")
-        // Every phone with USB-C video output that runs HyperOS is 64-bit ARM; this keeps the other
-        // architectures' copies of the TLS library (used for Wireless debugging) out of the APK.
-        ndk { abiFilters += "arm64-v8a" }
     }
 
     // The release key lives outside the repo; its location and passwords come from ~/.gradle/gradle.properties
@@ -68,36 +69,39 @@ android {
             signingConfig = signing
         }
         release {
-            // No R8: the shell helper is started by class name through app_process, and the Wireless debugging
-            // client relies on reflection. Both would break if classes were renamed or removed.
+            // No R8: the shell helper is started by class name through Shizuku UserService / app_process and
+            // relies on reflection into system services.
             isMinifyEnabled = false
             signingConfig = signing
         }
     }
 
-    // Compress the dex files inside the APK. Without code shrinking (see release{} above) the BouncyCastle library
-    // that the Wireless debugging client depends on is shipped whole, and stored uncompressed it doubles the download.
     packaging { dex { useLegacyPackaging = true } }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
     lint { checkReleaseBuilds = false; abortOnError = false }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
-    implementation("androidx.activity:activity-compose:1.9.3")
-    // On-device ADB client, so the shell helper can be started without a computer (see Adb.kt).
-    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
-    implementation("com.github.MuntashirAkon:sun-security-android:1.1")
-    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    // Shizuku API + provider to run the privileged shell helper without Wireless debugging or Wi-Fi.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }

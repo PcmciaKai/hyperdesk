@@ -35,6 +35,10 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     var displayId = -1
         private set
 
+    /** True when the virtual display was created with VIRTUAL_DISPLAY_FLAG_SECURE (root Shizuku). */
+    var isSecure = false
+        private set
+
     private val width get() = wm.maximumWindowMetrics.bounds.width()
     private val height get() = wm.maximumWindowMetrics.bounds.height()
     private val dpi get() = ctx.resources.displayMetrics.densityDpi
@@ -129,6 +133,7 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
      */
     fun displayLost() {
         displayId = -1
+        isSecure = false
         removeWindow()
         addWindow()
     }
@@ -140,6 +145,10 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
         ShellClient.createDisplay(s, width, height, dpi) { id ->
             requesting = false
             displayId = id
+            isSecure = false
+            if (id > 0) {
+                ShellClient.request("display_secure") { r -> isSecure = r == "1" }
+            }
             showStatus(if (id <= 0) "HyperDesk could not create its desktop display." else null)
             changed()
         }
@@ -148,6 +157,7 @@ class Bridge(private val svc: DeskService, val monitor: Display, private val cha
     private fun releaseDisplay() {
         if (displayId > 0) ShellClient.request("display_release")
         displayId = -1
+        isSecure = false
         changed()
     }
 

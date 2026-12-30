@@ -44,7 +44,7 @@ object Notifs {
             opts.pendingIntentBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
             pi.send(ctx, 0, null, null, null, null, opts.toBundle())
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }

@@ -42,6 +42,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,7 +67,6 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.layout.onSizeChanged
@@ -289,8 +290,8 @@ fun TaskbarContent(desk: Desk) {
     val slotPx = with(LocalDensity.current) { 50.dp.toPx() }
     val pinnedCount = desk.entries.count { it.pinned }
     var dragPkg by remember { mutableStateOf<String?>(null) }
-    var dragFromIdx by remember { mutableStateOf(-1) }
-    var dragDeltaX by remember { mutableStateOf(0f) }
+    var dragFromIdx by remember { mutableIntStateOf(-1) }
+    var dragDeltaX by remember { mutableFloatStateOf(0f) }
 
     if (dragPkg != null && (pinnedCount < 2 || desk.entries.getOrNull(dragFromIdx)?.let { it.pkg == dragPkg && it.pinned } != true)) {
         dragPkg = null

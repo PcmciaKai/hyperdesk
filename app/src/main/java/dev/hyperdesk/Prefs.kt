@@ -18,6 +18,11 @@ object Prefs {
         }
     }
 
+    /** Master switch: when false, HyperDesk leaves external displays and Chromecast mirroring alone. */
+    var enabled: Boolean
+        get() = sp.getBoolean("enabled", true)
+        set(v) { if (enabled != v) sp.edit { putBoolean("enabled", v) } }
+
     var pinned: List<String>
         get() = (sp.getString("pinned", null) ?: "com.android.chrome,com.android.settings,com.android.fileexplorer,com.mi.android.globalFileexplorer")
             .split(',').filter { it.isNotEmpty() }
@@ -82,10 +87,10 @@ object Prefs {
         get() = sp.getBoolean("autoKeyboard", false)
         set(v) = sp.edit { putBoolean("autoKeyboard", v) }
 
-    /** HyperDesk has paired with the phone's Wireless debugging at least once. */
-    var paired: Boolean
-        get() = sp.getBoolean("paired", false)
-        set(v) { if (paired != v) sp.edit { putBoolean("paired", v) } }
+    /** Package names that should always open on the phone screen (e.g. banking apps or password managers). */
+    var phoneOnlyApps: Set<String>
+        get() = sp.getStringSet("phoneOnlyApps", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit { putStringSet("phoneOnlyApps", v.toSet()) }
 
     /** The first-run setup guide has been finished or skipped. */
     var onboarded: Boolean

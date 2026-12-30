@@ -3,15 +3,18 @@ package dev.hyperdesk.shell
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import org.json.JSONArray
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 data class Task(
@@ -19,17 +22,38 @@ data class Task(
     val bounds: Rect, val scale: Float, val mode: Int, val ffmode: Int, val cls: String = "",
 )
 
-/** App-side connection to [ShellServer]. All requests run on one background thread. */
+/** App-side connection to [ShellServer] (via Shizuku [IShellService] or legacy [HelperProvider]). */
 object ShellClient {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var shizuku: IShellService? = null
     @Volatile private var remote: IBinder? = null
     private val self = Binder()
 
-    val connected get() = remote?.isBinderAlive == true
+    val connected: Boolean
+        get() = shizuku?.asBinder()?.isBinderAlive == true || remote?.isBinderAlive == true
+
+    /** True when the active connection is managed by Shizuku UserService. */
+    val viaShizuku: Boolean
+        get() = shizuku?.asBinder()?.isBinderAlive == true
 
     /** Listeners told (on the main thread) when the helper appears. */
-    val onConnected = ArrayList<() -> Unit>()
+    val onConnected = CopyOnWriteArrayList<() -> Unit>()
+
+    fun attachShizuku(service: IShellService) {
+        shizuku = service
+        try {
+            service.asBinder().linkToDeath({
+                if (shizuku === service) shizuku = null
+            }, 0)
+        } catch (_: Exception) {
+        }
+        main.post { onConnected.toList().forEach { it() } }
+    }
+
+    fun detachShizuku(service: IShellService? = null) {
+        if (service == null || shizuku === service) shizuku = null
+    }
 
     fun attach(binder: IBinder) {
         remote = binder
@@ -44,26 +68,44 @@ object ShellClient {
         main.post { onConnected.toList().forEach { it() } }
     }
 
+    private fun parseReply(line: String, r: String?): String? {
+        if (r == null) return null
+        return if (r.startsWith("ok\t")) r.substring(3) else {
+            android.util.Log.w("HyperDesk", "helper: $line -> $r")
+            null
+        }
+    }
+
     private fun requestSync(line: String): String? {
+        val svc = shizuku
+        if (svc != null) {
+            return try {
+                parseReply(line, svc.request(line))
+            } catch (e: Exception) {
+                if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                    if (shizuku === svc) shizuku = null
+                }
+                null
+            }
+        }
         val b = remote ?: return null
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
             data.writeString(line)
             if (!b.transact(ShellServer.TRANSACT_REQUEST, data, reply, 0)) return null
-            val r = reply.readString() ?: return null
-            if (r.startsWith("ok\t")) r.substring(3) else {
-                android.util.Log.w("HyperDesk", "helper: $line -> $r")
-                null
-            }
-        } catch (e: Exception) {
-            if (!b.isBinderAlive) remote = null
+            parseReply(line, reply.readString())
+        } catch (_: Exception) {
+            if (!b.isBinderAlive && remote === b) remote = null
             null
         } finally {
             data.recycle()
             reply.recycle()
         }
     }
+
+    /** Blocking request for background threads (never call from the main thread). */
+    fun requestBlocking(vararg parts: Any): String? = requestSync(parts.joinToString("\t"))
 
     /** Sends a request; [cb] gets the payload on the main thread, or null on failure. */
     fun request(vararg parts: Any, cb: ((String?) -> Unit)? = null) {
@@ -75,23 +117,35 @@ object ShellClient {
     }
 
     /** Captures what a window currently shows, for drawing a drag preview. Null if unavailable. */
-    fun snapshot(taskId: Int, cb: (android.graphics.Bitmap?) -> Unit) {
+    fun snapshot(taskId: Int, cb: (Bitmap?) -> Unit) {
         io.execute {
-            val b = remote
-            var bmp: android.graphics.Bitmap? = null
-            if (b != null) {
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
+            var bmp: Bitmap? = null
+            val svc = shizuku
+            if (svc != null) {
                 try {
-                    data.writeInt(taskId)
-                    if (b.transact(ShellServer.TRANSACT_SNAPSHOT, data, reply, 0) && reply.readInt() == 1) {
-                        val hb = android.hardware.HardwareBuffer.CREATOR.createFromParcel(reply)
-                        bmp = android.graphics.Bitmap.wrapHardwareBuffer(hb, null)
+                    val hb = svc.snapshot(taskId)
+                    if (hb != null) bmp = hb.use { Bitmap.wrapHardwareBuffer(it, null) }
+                } catch (e: Exception) {
+                    if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                        if (shizuku === svc) shizuku = null
                     }
-                } catch (_: Exception) {
-                } finally {
-                    data.recycle()
-                    reply.recycle()
+                }
+            } else {
+                val b = remote
+                if (b != null) {
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInt(taskId)
+                        if (b.transact(ShellServer.TRANSACT_SNAPSHOT, data, reply, 0) && reply.readInt() == 1) {
+                            val hb = android.hardware.HardwareBuffer.CREATOR.createFromParcel(reply)
+                            bmp = hb.use { Bitmap.wrapHardwareBuffer(it, null) }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        data.recycle()
+                        reply.recycle()
+                    }
                 }
             }
             main.post { cb(bmp) }
@@ -102,18 +156,29 @@ object ShellClient {
     fun createDisplay(surface: android.view.Surface, width: Int, height: Int, dpi: Int, cb: (Int) -> Unit) {
         io.execute {
             var id = -1
-            val b = remote
-            if (b != null) {
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
+            val svc = shizuku
+            if (svc != null) {
                 try {
-                    surface.writeToParcel(data, 0)
-                    data.writeInt(width); data.writeInt(height); data.writeInt(dpi)
-                    if (b.transact(ShellServer.TRANSACT_DISPLAY, data, reply, 0)) id = reply.readInt()
-                } catch (_: Exception) {
-                } finally {
-                    data.recycle()
-                    reply.recycle()
+                    id = svc.createDisplay(surface, width, height, dpi)
+                } catch (e: Exception) {
+                    if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                        if (shizuku === svc) shizuku = null
+                    }
+                }
+            } else {
+                val b = remote
+                if (b != null) {
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        surface.writeToParcel(data, 0)
+                        data.writeInt(width); data.writeInt(height); data.writeInt(dpi)
+                        if (b.transact(ShellServer.TRANSACT_DISPLAY, data, reply, 0)) id = reply.readInt()
+                    } catch (_: Exception) {
+                    } finally {
+                        data.recycle()
+                        reply.recycle()
+                    }
                 }
             }
             main.post { cb(id) }
@@ -122,12 +187,24 @@ object ShellClient {
 
     /** One-way pointer event for the virtual mouse; cheap enough to send for every touch move. */
     fun pointer(kind: Int, a: Int, b: Int) {
+        val svc = shizuku
+        if (svc != null) {
+            try {
+                svc.pointer(kind, a, b)
+            } catch (e: Exception) {
+                if (e is DeadObjectException || !svc.asBinder().isBinderAlive) {
+                    if (shizuku === svc) shizuku = null
+                }
+            }
+            return
+        }
         val r = remote ?: return
         val data = Parcel.obtain()
         try {
             data.writeInt(kind); data.writeInt(a); data.writeInt(b)
             r.transact(ShellServer.TRANSACT_POINTER, data, null, IBinder.FLAG_ONEWAY)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (!r.isBinderAlive && remote === r) remote = null
         } finally {
             data.recycle()
         }
@@ -163,16 +240,15 @@ object ShellClient {
     }
 }
 
-/** Receives the helper's binder. Only the shell user (or root) may deliver it. */
+/** Receives the helper's binder when started over adb via scripts/start-helper.sh. Only shell (or root) may call it. */
 class HelperProvider : ContentProvider() {
     override fun onCreate() = true
 
-    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) throw SecurityException("not shell")
         if (method == "binder") {
             extras?.getBinder("binder")?.let(ShellClient::attach)
-            // The helper calls us whenever our process has (re)started: make sure the taskbar service came back too.
             val ctx = context
             if (ctx != null) Handler(Looper.getMainLooper()).postDelayed({ dev.hyperdesk.Sys.ensureServiceBound(ctx) }, 3000)
         }

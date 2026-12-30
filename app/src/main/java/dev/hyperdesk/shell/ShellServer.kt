@@ -1,5 +1,6 @@
 package dev.hyperdesk.shell
 
+import android.annotation.SuppressLint
 import android.graphics.Rect
 import android.net.LocalServerSocket
 import android.net.LocalSocket
@@ -16,14 +17,15 @@ import java.io.PrintWriter
 import kotlin.concurrent.thread
 
 /**
- * Runs as the shell user (uid 2000), started over adb with app_process. It gives the app the
- * window-management and input calls that only shell or system may make.
+ * Runs as the shell (uid 2000) or root (uid 0) user via Shizuku UserService or app_process.
+ * It gives the app the window-management, display, audio and input calls that only shell or system may make.
  *
  * Protocol: one request per line, fields separated by tabs; one reply line, "ok\t<payload>" or "err\t<message>".
  */
+@SuppressLint("PrivateApi", "BlockedPrivateApi")
 object ShellServer {
     const val SOCKET = "hyperdesk_shell"
-    const val VERSION = 1
+    const val VERSION = 2
 
     private val associated = HashMap<String, String>()
     private val unscaledDisplays = HashSet<Int>()
@@ -52,7 +54,7 @@ object ShellServer {
         }
         while (true) {
             val s = server.accept()
-            val uid = try { s.peerCredentials.uid } catch (e: Exception) { -1 }
+            val uid = try { s.peerCredentials.uid } catch (_: Exception) { -1 }
             if (uid != allowedUid && uid != 0 && uid != 2000) {
                 s.close()
                 continue
@@ -72,27 +74,45 @@ object ShellServer {
     private var appUid = -1
     @Volatile private var appLinked = false
 
+    internal fun handleRequest(line: String): String = try {
+        "ok\t" + handle(line.split('\t'))
+    } catch (t: Throwable) {
+        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        "err\t$c"
+    }
+
+    internal fun takeSnapshot(taskId: Int): android.hardware.HardwareBuffer? = try {
+        val snap = atmCall("takeTaskSnapshot", taskId, false)
+        snap?.javaClass?.getMethod("getHardwareBuffer")?.invoke(snap) as? android.hardware.HardwareBuffer
+    } catch (_: Throwable) {
+        null
+    }
+
+    internal fun createDesktopDisplay(surface: android.view.Surface, width: Int, height: Int, dpi: Int): Int = try {
+        DesktopDisplay.create(surface, width, height, dpi)
+    } catch (t: Throwable) {
+        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        System.err.println("desktop display: $c")
+        -1
+    }
+
+    internal fun cleanup() {
+        try { Pointer.stop() } catch (_: Throwable) {}
+        try { DesktopDisplay.release() } catch (_: Throwable) {}
+        try { mouse(-1) } catch (_: Throwable) {}
+    }
+
     private val service = object : android.os.Binder() {
         override fun onTransact(code: Int, data: android.os.Parcel, reply: android.os.Parcel?, flags: Int): Boolean {
             val uid = getCallingUid()
             if (uid != appUid && uid != 0 && uid != 2000) return false
             when (code) {
                 TRANSACT_REQUEST -> {
-                    val line = data.readString() ?: ""
-                    val r = try {
-                        "ok\t" + handle(line.split('\t'))
-                    } catch (t: Throwable) {
-                        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-                        "err\t$c"
-                    }
-                    reply?.writeString(r)
+                    reply?.writeString(handleRequest(data.readString() ?: ""))
                     return true
                 }
                 TRANSACT_SNAPSHOT -> {
-                    val buffer = try {
-                        val snap = atmCall("takeTaskSnapshot", data.readInt(), false)
-                        snap?.javaClass?.getMethod("getHardwareBuffer")?.invoke(snap) as? android.hardware.HardwareBuffer
-                    } catch (t: Throwable) { null }
+                    val buffer = takeSnapshot(data.readInt())
                     if (buffer == null) reply?.writeInt(0) else {
                         reply?.writeInt(1)
                         buffer.writeToParcel(reply!!, 0)
@@ -104,14 +124,8 @@ object ShellServer {
                     return true
                 }
                 TRANSACT_DISPLAY -> {
-                    val id = try {
-                        val surface = android.view.Surface.CREATOR.createFromParcel(data)
-                        DesktopDisplay.create(surface, data.readInt(), data.readInt(), data.readInt())
-                    } catch (t: Throwable) {
-                        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-                        System.err.println("desktop display: $c")
-                        -1
-                    }
+                    val surface = android.view.Surface.CREATOR.createFromParcel(data)
+                    val id = createDesktopDisplay(surface, data.readInt(), data.readInt(), data.readInt())
                     reply?.writeInt(id)
                     return true
                 }
@@ -193,6 +207,7 @@ object ShellServer {
         "fixnav" -> fixNav()
         "display_release" -> { DesktopDisplay.release(); "" }
         "display_resize" -> { DesktopDisplay.resize(a[1].toInt(), a[2].toInt(), a[3].toInt()); "" }
+        "display_secure" -> if (DesktopDisplay.isSecure) "1" else "0"
         "density" -> density(a[1].toInt(), a.getOrNull(2)?.toIntOrNull())
         "imepolicy" -> imePolicy(a[1].toInt(), a.getOrNull(2)?.toIntOrNull())
         "pointer_start" -> Pointer.start(a[1].toInt())
@@ -204,6 +219,7 @@ object ShellServer {
         "audio_list" -> audioList()
         "audio_set" -> audioSet(a[1].toInt())
         "audio_clear" -> audioClear()
+        "audio_recover" -> audioRecover(a.getOrNull(1).orEmpty(), a.getOrNull(2).orEmpty())
         "kbd_list" -> kbdList()
         "kbd_set" -> kbdSet(a[1], a[2])
         "sh" -> sh(a.drop(1).joinToString(" "))
@@ -246,7 +262,7 @@ object ShellServer {
         }
         try {
             atmCall("setFocusedTask", taskId)
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             val opts = android.os.Bundle().apply { putInt("android.activity.windowingMode", 6) }
             atmCall("startActivityFromRecents", taskId, opts)
         }
@@ -644,8 +660,12 @@ object ShellServer {
     object DesktopDisplay {
         // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | SHOULD_SHOW_SYSTEM_DECORATIONS | TRUSTED
         private const val FLAGS = 1 or 8 or 64 or 512 or 1024
+        // VIRTUAL_DISPLAY_FLAG_SECURE (requires CAPTURE_SECURE_VIDEO_OUTPUT; succeeds with root Shizuku).
+        private const val FLAG_SECURE = 4
         private var callback: Any? = null
         var id = -1
+            private set
+        var isSecure = false
             private set
 
         private val dms: Any by lazy {
@@ -656,11 +676,9 @@ object ShellServer {
         private fun call(name: String, vararg args: Any?): Any? =
             dms.javaClass.methods.first { it.name == name && it.parameterTypes.size == args.size }.invoke(dms, *args)
 
-        @Synchronized
-        fun create(surface: android.view.Surface, width: Int, height: Int, dpi: Int): Int {
-            release()
+        private fun buildConfig(surface: android.view.Surface, width: Int, height: Int, dpi: Int, flags: Int): Any {
             val b = android.hardware.display.VirtualDisplayConfig.Builder("HyperDesk", width, height, dpi)
-                .setFlags(FLAGS)
+                .setFlags(flags)
                 .setSurface(surface)
             // No requested refresh rate: HyperOS's compositor gates virtual displays that ask for one and can stop
             // drawing them altogether. Without it the display simply follows the phone's own rate.
@@ -668,14 +686,34 @@ object ShellServer {
             for ((name, value) in listOf("setIgnoreActivitySizeRestrictions" to true, "setHomeSupported" to true)) {
                 try { b.javaClass.getMethod(name, Boolean::class.javaPrimitiveType).invoke(b, value) } catch (_: Throwable) {}
             }
-            // The callback is also the display's token: the display goes away if this process dies.
-            val cb = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
-                .getMethod("asInterface", IBinder::class.java).invoke(null, android.os.Binder())
-            val newId = call("createVirtualDisplay", b.build(), cb, null, "com.android.shell") as Int
-            if (newId < 0) throw IllegalStateException("createVirtualDisplay returned $newId")
-            callback = cb
-            id = newId
-            return newId
+            return b.build()
+        }
+
+        private fun tryCreate(surface: android.view.Surface, width: Int, height: Int, dpi: Int, flags: Int): Pair<Int, Any>? {
+            val pkgs = if (android.os.Process.myUid() == 0) listOf("android", "com.android.shell") else listOf("com.android.shell")
+            for (pkg in pkgs) {
+                try {
+                    val cb = Class.forName("android.hardware.display.IVirtualDisplayCallback\$Stub")
+                        .getMethod("asInterface", IBinder::class.java).invoke(null, android.os.Binder())!!
+                    val newId = call("createVirtualDisplay", buildConfig(surface, width, height, dpi, flags), cb, null, pkg) as Int
+                    if (newId >= 0) return newId to cb
+                } catch (_: Throwable) {
+                }
+            }
+            return null
+        }
+
+        @Synchronized
+        fun create(surface: android.view.Surface, width: Int, height: Int, dpi: Int): Int {
+            release()
+            // Try with VIRTUAL_DISPLAY_FLAG_SECURE first so FLAG_SECURE apps (banking, password managers)
+            // render on the monitor when running with root privileges; fall back to standard flags on non-root shell.
+            val created = tryCreate(surface, width, height, dpi, FLAGS or FLAG_SECURE)?.also { isSecure = true }
+                ?: tryCreate(surface, width, height, dpi, FLAGS)?.also { isSecure = false }
+                ?: throw IllegalStateException("createVirtualDisplay failed")
+            id = created.first
+            callback = created.second
+            return id
         }
 
         @Synchronized
@@ -683,6 +721,7 @@ object ShellServer {
             val cb = callback ?: return
             callback = null
             id = -1
+            isSecure = false
             try { call("releaseVirtualDisplay", cb) } catch (_: Throwable) {}
         }
 
@@ -703,32 +742,20 @@ object ShellServer {
         private var proc: Process? = null
         private var out: java.io.Writer? = null
         private var descriptor: String? = null
+        @Volatile private var lastDisplayId = -1
+        private var lastRespawnAt = 0L
 
-        @Synchronized
-        fun start(displayId: Int): String {
-            val fresh = proc?.isAlive != true
-            if (fresh) {
-                val p = ProcessBuilder("uinput", "-").redirectErrorStream(true).start()
-                proc = p
-                out = p.outputStream.writer()
-                thread(isDaemon = true) { try { p.inputStream.copyTo(java.io.OutputStream.nullOutputStream()) } catch (_: Throwable) {} }
-                // EV_KEY + EV_REL; left/right/middle buttons; X, Y, horizontal wheel, wheel.
-                write("""{"id":1,"command":"register","name":"$TOUCHPAD_NAME","vid":6353,"pid":20107,"bus":"usb","configuration":[{"type":100,"data":[1,2]},{"type":101,"data":[272,273,274]},{"type":102,"data":[0,1,6,8]}]}""")
-            }
-            val attempts = if (fresh) 15 else 1
-            for (i in 0 until attempts) {
-                val bound = bindTouchpad(displayId)
-                if (bound != null) {
-                    descriptor = bound
-                    return "1"
-                }
-                if (i + 1 < attempts) Thread.sleep(100)
-            }
-            return "0"
+        private fun spawnLocked() {
+            stopProcessLocked()
+            val p = ProcessBuilder("uinput", "-").redirectErrorStream(true).start()
+            proc = p
+            out = p.outputStream.writer()
+            thread(isDaemon = true) { try { p.inputStream.copyTo(java.io.OutputStream.nullOutputStream()) } catch (_: Throwable) {} }
+            // EV_KEY + EV_REL; left/right/middle buttons; X, Y, horizontal wheel, wheel.
+            writeLocked("""{"id":1,"command":"register","name":"$TOUCHPAD_NAME","vid":6353,"pid":20107,"bus":"usb","configuration":[{"type":100,"data":[1,2]},{"type":101,"data":[272,273,274]},{"type":102,"data":[0,1,6,8]}]}""")
         }
 
-        @Synchronized
-        fun stop() {
+        private fun stopProcessLocked() {
             unbindTouchpad(descriptor)
             descriptor = null
             try { out?.close() } catch (_: Throwable) {}
@@ -737,30 +764,82 @@ object ShellServer {
             out = null
         }
 
+        private fun tryBindLocked(displayId: Int, attempts: Int): Boolean {
+            for (i in 0 until attempts) {
+                val bound = try { bindTouchpad(displayId) } catch (_: Throwable) { null }
+                if (bound != null) {
+                    descriptor = bound
+                    return true
+                }
+                if (i + 1 < attempts) Thread.sleep(100)
+            }
+            return false
+        }
+
         @Synchronized
-        private fun write(line: String) {
-            val o = out ?: return
-            try {
+        fun start(displayId: Int): String {
+            lastDisplayId = displayId
+            val fresh = proc?.isAlive != true
+            if (fresh) spawnLocked()
+            if (tryBindLocked(displayId, if (fresh || descriptor == null) 15 else 3)) return "1"
+            // If an existing uinput process went stale without dying, respawn once and retry.
+            if (!fresh) {
+                spawnLocked()
+                if (tryBindLocked(displayId, 15)) return "1"
+            }
+            return "0"
+        }
+
+        @Synchronized
+        fun stop() {
+            lastDisplayId = -1
+            stopProcessLocked()
+        }
+
+        private fun writeLocked(line: String): Boolean {
+            val o = out ?: return false
+            return try {
                 o.write(line)
                 o.write("\n")
                 o.flush()
-            } catch (t: Throwable) {
-                stop()
+                true
+            } catch (_: Throwable) {
+                stopProcessLocked()
+                false
             }
         }
 
+        @Synchronized
         fun event(kind: Int, a: Int, b: Int) {
+            if (proc?.isAlive != true) {
+                val d = lastDisplayId
+                val now = android.os.SystemClock.uptimeMillis()
+                if (d <= 0 || now - lastRespawnAt < 3_000L) return
+                lastRespawnAt = now
+                try {
+                    spawnLocked()
+                    tryBindLocked(d, 8)
+                } catch (_: Throwable) {
+                    return
+                }
+            }
             val ev = when (kind) {
-                MOVE -> "2,0,$a,2,1,$b,0,0,0"
+                MOVE -> buildString {
+                    if (a != 0) append("2,0,$a,")
+                    if (b != 0) append("2,1,$b,")
+                    if (isEmpty()) return
+                    append("0,0,0")
+                }
                 SCROLL -> buildString {
                     if (a != 0) append("2,8,$a,")
                     if (b != 0) append("2,6,$b,")
+                    if (isEmpty()) return
                     append("0,0,0")
                 }
                 BUTTON -> "1,$a,$b,0,0,0"
                 else -> return
             }
-            write("""{"id":1,"command":"inject","events":[$ev]}""")
+            writeLocked("""{"id":1,"command":"inject","events":[$ev]}""")
         }
     }
 
@@ -797,7 +876,7 @@ object ShellServer {
         if (set != null) {
             wm.javaClass.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).invoke(wm, displayId, set)
         }
-        return wm.javaClass.getMethod("getDisplayImePolicy", Int::class.javaPrimitiveType).invoke(wm, displayId).toString()
+        return wm.javaClass.getMethod("getDisplayImePolicy", Int::class.javaPrimitiveType).invoke(wm, displayId)?.toString() ?: "0"
     }
 
     /**
@@ -915,8 +994,169 @@ object ShellServer {
         }
     }
 
+    private data class AlsaCard(val card: Int, val usbId: String, val name: String, val playbackDevice: Int)
+
+    private fun normalizeUsbId(raw: String): String {
+        val parts = raw.trim().lowercase().split(':')
+        if (parts.size != 2) return ""
+        val v = parts[0].toIntOrNull(16) ?: return ""
+        val p = parts[1].toIntOrNull(16) ?: return ""
+        return "%04x:%04x".format(java.util.Locale.US, v, p)
+    }
+
+    private fun cardNumberOf(address: String): Int? =
+        Regex("card=(\\d+);").find(address)?.groupValues?.get(1)?.toIntOrNull()
+
+    /**
+     * Reads attached USB ALSA cards from `/proc/asound`, falling back to `dumpsys usb` when SELinux
+     * restricts `/proc/asound` for uid 2000.
+     */
+    private fun alsaUsbCards(): List<AlsaCard> {
+        val out = ArrayList<AlsaCard>()
+        val root = java.io.File("/proc/asound")
+        if (root.isDirectory) {
+            val playbackByCard = HashMap<Int, Int>()
+            try {
+                val pcm = java.io.File(root, "pcm")
+                if (pcm.canRead()) {
+                    val rx = Regex("^(\\d+)-(\\d+):.*playback", RegexOption.IGNORE_CASE)
+                    for (line in pcm.readLines()) {
+                        val m = rx.find(line.trim()) ?: continue
+                        val card = m.groupValues[1].toIntOrNull() ?: continue
+                        val dev = m.groupValues[2].toIntOrNull() ?: continue
+                        val cur = playbackByCard[card]
+                        if (cur == null || dev < cur) playbackByCard[card] = dev
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            val dirs = try { root.listFiles() } catch (_: Throwable) { null }
+            if (dirs != null) {
+                for (dir in dirs) {
+                    val m = Regex("^card(\\d+)$").matchEntire(dir.name) ?: continue
+                    val card = m.groupValues[1].toIntOrNull() ?: continue
+                    val usbId = try {
+                        java.io.File(dir, "usbid").takeIf { it.canRead() }?.readText()?.let(::normalizeUsbId).orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    if (usbId.isEmpty()) continue
+                    val idName = try {
+                        java.io.File(dir, "id").takeIf { it.canRead() }?.readText()?.trim().orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    out.add(AlsaCard(card, usbId, idName, playbackByCard[card] ?: -1))
+                }
+            }
+        }
+        if (out.isNotEmpty()) return out.sortedBy { it.card }
+        return alsaCardsFromDumpsys()
+    }
+
+    /** Fallback parser for `dumpsys usb` (AlsaCardsParser records printed by system_server). */
+    private fun alsaCardsFromDumpsys(): List<AlsaCard> = try {
+        val dump = sh("dumpsys usb 2>/dev/null")
+        val out = ArrayList<AlsaCard>()
+        val seen = HashSet<Int>()
+        // Match lines containing cardNum / card and hasPlayback / cardName from UsbAlsaManager dumps.
+        val cardRx = Regex("card(?:Num)?\\s*[:=]\\s*(\\d+)", RegexOption.IGNORE_CASE)
+        val nameRx = Regex("(?:cardName|name)\\s*[:=]\\s*([^,\\]\\n]+)", RegexOption.IGNORE_CASE)
+        val pbRx = Regex("hasPlayback\\s*[:=]\\s*(true|false)", RegexOption.IGNORE_CASE)
+        val usbRx = Regex("([0-9a-fA-F]{4}:[0-9a-fA-F]{4})")
+        for (line in dump.lines()) {
+            val pb = pbRx.find(line) ?: continue
+            val cm = cardRx.find(line) ?: continue
+            val card = cm.groupValues[1].toIntOrNull() ?: continue
+            if (!seen.add(card)) continue
+            val hasPb = pb.groupValues[1].equals("true", ignoreCase = true)
+            val name = nameRx.find(line)?.groupValues?.get(1)?.trim().orEmpty()
+            val usbId = usbRx.find(line)?.groupValues?.get(1)?.let(::normalizeUsbId).orEmpty()
+            out.add(AlsaCard(card, usbId, name, if (hasPb) 0 else -1))
+        }
+        out.sortedBy { it.card }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    private fun buildDeviceAttributes(type: Int, address: String, name: String): Any {
+        val cls = Class.forName("android.media.AudioDeviceAttributes")
+        return try {
+            // ROLE_OUTPUT = 2
+            cls.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
+                .newInstance(2, type, address)
+        } catch (_: Throwable) {
+            val c = cls.constructors.first { it.parameterTypes.size == 6 }
+            c.newInstance(2, type, address, name, emptyList<Any>(), emptyList<Any>())
+        }
+    }
+
+    private fun setWiredDeviceState(type: Int, address: String, name: String, state: Int): Boolean {
+        val attr = buildDeviceAttributes(type, address, name)
+        val methods = audioService.javaClass.methods.filter { it.name == "setWiredDeviceConnectionState" }
+        methods.firstOrNull { it.parameterTypes.size == 4 && it.parameterTypes[0].name == "android.media.AudioDeviceAttributes" }?.let { m ->
+            m.invoke(audioService, attr, state, "hyperdesk", false)
+            return true
+        }
+        methods.firstOrNull { it.parameterTypes.size == 3 && it.parameterTypes[0].name == "android.media.AudioDeviceAttributes" }?.let { m ->
+            m.invoke(audioService, attr, state, "hyperdesk")
+            return true
+        }
+        methods.firstOrNull { it.parameterTypes.size == 5 }?.let { m ->
+            m.invoke(audioService, type, state, address, name, "hyperdesk")
+            return true
+        }
+        return false
+    }
+
+    /**
+     * When a USB hub has both a webcam and a real USB audio interface, Android's UsbAlsaManager often
+     * claims the single USB audio slot for the webcam and ignores the audio interface. This disconnects
+     * any conflicting webcam output and registers the evicted ALSA playback card with AudioService.
+     */
+    private fun audioRecover(webcamCsv: String, audioCsv: String): String {
+        val webcamIds = webcamCsv.split(',').mapNotNull { normalizeUsbId(it).ifEmpty { null } }.toSet()
+        val wantedAudioIds = audioCsv.split(',').mapNotNull { normalizeUsbId(it).ifEmpty { null } }.toSet()
+        val cards = alsaUsbCards()
+        if (cards.isEmpty()) return "none"
+        val cardUsbMap = cards.associate { it.card to it.usbId }
+        val devices = outputDevices()
+        val registeredCards = devices.mapNotNull { cardNumberOf(it.address) }.toSet()
+
+        val missing = cards.filter { c ->
+            c.playbackDevice >= 0 &&
+                c.card !in registeredCards &&
+                (c.usbId.isEmpty() || c.usbId !in webcamIds) &&
+                (c.usbId.isEmpty() || wantedAudioIds.isEmpty() || c.usbId in wantedAudioIds)
+        }
+        if (missing.isEmpty()) return "none"
+
+        var disconnectedWebcam = false
+        for (d in devices) {
+            if (d.type != 11 && d.type != 22 && d.type != 12) continue
+            val usbId = cardNumberOf(d.address)?.let { cardUsbMap[it] } ?: continue
+            if (usbId.isNotEmpty() && usbId in webcamIds) {
+                try {
+                    if (setWiredDeviceState(d.type, d.address, d.productName?.toString().orEmpty(), 0)) {
+                        disconnectedWebcam = true
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (disconnectedWebcam) {
+            try { Thread.sleep(120) } catch (_: Throwable) {}
+        }
+
+        val target = missing.first()
+        val addr = "card=${target.card};device=${target.playbackDevice}"
+        val ok = setWiredDeviceState(11 /* TYPE_USB_DEVICE */, addr, target.name.ifEmpty { "USB Audio" }, 1)
+        return if (ok) "recovered:${target.card}:${target.playbackDevice}" else "failed"
+    }
+
     private fun audioList(): String {
         val devices = outputDevices()
+        val cardUsbMap = alsaUsbCards().associate { it.card to it.usbId }
         val active = audioAttrList("getDevicesForAttributes", mediaAttributes)
             .ifEmpty { audioAttrList("getDevicesForAttributesUnprotected", mediaAttributes) }
         val preferred = audioAttrList("getPreferredDevicesForStrategy", mediaStrategyId)
@@ -927,6 +1167,7 @@ object ShellServer {
             o.put("type", d.type)
             o.put("name", d.productName?.toString().orEmpty())
             o.put("address", d.address)
+            o.put("usbid", cardNumberOf(d.address)?.let { cardUsbMap[it] }.orEmpty())
             o.put("active", matchesAudioAttr(d, active, devices))
             o.put("preferred", matchesAudioAttr(d, preferred, devices))
             arr.put(o)
